@@ -13,8 +13,24 @@
 > only.
 
 Scrapes call recordings from the mCallCenter portal, samples a subset for QA,
-transcribes and scores them via Gemini against Homelands Group's sales-call
-rubric, and produces a final Excel report.
+and scores them against Homelands Group's sales-call rubric (11 criteria,
+multilingual — Sinhala, Tamil, English, or a mix), producing a final Excel
+report. Calls are scored three ways so the methods can be compared against
+each other and against a human-rated gold set:
+
+- **B1 — audio baseline (no LLM).** Rule-based scoring from audio features
+  alone (talk ratio, silence, pacing) — the non-LLM reference point.
+- **M1 — Gemini LLM.** Full rubric prompt against the recording, returning a
+  structured per-criterion breakdown, tones, and total score.
+- **M3 — hybrid.** Blends B1 and M1 per criterion (LLM-weighted, with the
+  rule-based score as an independent cross-check) and flags criteria where
+  the two disagree.
+
+Every LLM response is validated against the rubric before use (missing/
+out-of-range scores are corrected and flagged, totals are always recomputed
+rather than trusted), and every call that can't be scored — too short,
+recording missing, Gemini retries exhausted — gets a logged reason instead
+of silently disappearing from the data.
 
 ## Setup
 
@@ -113,10 +129,13 @@ recording downloads:
   diagnosing a block — see below)
 - `--seed`: fixes the random sample for reproducibility
 
-Then transcribe/score the sampled recordings and build the report:
+Then transcribe/score the sampled recordings (M1), add the audio baseline
+and hybrid blend (B1/M3), and build the report:
 
 ```powershell
 .\.venv\Scripts\python.exe -m src.main transcribe --max-workers 5
+.\.venv\Scripts\python.exe -m src.main score-baseline
+.\.venv\Scripts\python.exe -m src.main score-hybrid
 .\.venv\Scripts\python.exe -m src.main build-report
 ```
 
@@ -124,6 +143,21 @@ Each command defaults to the latest matching file in `data/samples/`, or pass
 `--input` explicitly. Individual stages (`fetch-month`, `sample`,
 `fetch-recordings`) are also available if you want to run/debug one piece at
 a time — see `--help` on each subcommand.
+
+Two more subcommands exist only for the method comparison, not the real
+pipeline: `score-naive` (B2 — one Gemini call, no rubric breakdown) and
+`score-transcribe-then-score` (M2 — transcribe and score as two separate
+Gemini calls). Once a hybrid-scored CSV (and optionally these two) exist,
+compare every method against a human-rated gold set:
+
+```powershell
+.\.venv\Scripts\python.exe -m src.evaluation.run_experiments --gold data/gold/gold_scores.csv
+```
+
+This reports MAE, Spearman rank correlation, weighted Cohen's kappa, and
+tone accuracy/macro-F1 for each method (B1/M1/M3, and B2/M2 if present).
+`--write-gold-template` writes an empty gold CSV with the right headers to
+fill in by hand.
 
 ## Project layout
 
@@ -138,10 +172,29 @@ a time — see `--help` on each subcommand.
 - `src/http_client.py` — paginates the call log table and downloads
   recordings via plain HTTP (reusing the browser session's cookies), not a
   second browser session
-- `src/gemini_client.py` — uploads each recording to Gemini, returns a
-  structured transcript/tones/score
-- `src/rubric.py` — the actual Homelands QA rubric (11 criteria, max 39)
-  used in the Gemini prompt and the report's score columns
+- `src/audio_prep.py` — normalizes a downloaded recording into mono 16kHz
+  PCM WAV (via PyAV, no system ffmpeg needed) for the baseline and Gemini
+- `src/rubric.py` — the actual Homelands QA rubric (11 criteria, max 39),
+  multilingual (Sinhala/Tamil/English/mix)
+- `src/prompts.py` — Gemini prompt variants: M1 (full rubric, used by the
+  real pipeline), plus B2/M2 (comparison-only ablations)
+- `src/gemini_client.py` — uploads each recording to Gemini (M1 prompt),
+  returns a structured transcript/tones/score
+- `src/baseline/audio_features.py` — B1's audio-only feature extraction
+  (VAD, turn segmentation, talk ratio/silence/pacing) — no ASR, no LLM
+- `src/baseline/rule_scorer.py` — B1: turns those features into a rubric
+  score with no transcript (criteria about call content score 0 by design)
+- `src/pipeline/hybrid_scorer.py` — M3: blends B1 and M1 per criterion,
+  flags disagreements, always recomputes the total
+- `src/pipeline/validation.py` — validates a parsed Gemini evaluation
+  against the rubric (clamps/flags out-of-range or missing scores, never
+  trusts a reported total)
+- `src/pipeline/fallback.py` — structured unscored-call records so a call
+  that fails to score is logged with a reason, not dropped
+- `src/evaluation/metrics.py` — MAE, Spearman, weighted Cohen's kappa, and
+  tone accuracy/macro-F1 against the human gold set
+- `src/evaluation/run_experiments.py` — runs every implemented method
+  against the gold set and prints a side-by-side comparison table
 - `src/report.py` — builds the final `.xlsx` (Call Details, Summary, By
   Agent sheets)
 - `src/usage_tracker.py` — logs every Gemini call locally (tokens,
@@ -218,3 +271,8 @@ it picks rows.
 Confirm this is acceptable under your company's data-handling policy before
 running this at real scale — these are real customer voice recordings, not
 synthetic test data.
+
+**Still needed, not yet done:** a human-scored gold set large enough for a
+formal method comparison (today's comparison runs on a handful of calls),
+EDA notebooks, the A1 (cheap vs. strong model) and A2 (repeat-run
+consistency) ablations, and written reproducibility/data-privacy docs.

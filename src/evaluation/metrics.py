@@ -1,7 +1,7 @@
 """Scoring-accuracy and tone-classification metrics for comparing a
 method's predictions against the human gold set (data/gold/gold_scores.csv).
 
-Covers the metrics in PROJECT_STRUCTURE_AND_ARCHITECTURE.md section 4:
+Covers these metrics:
 - MAE (total score and per rubric criterion)
 - Spearman rank correlation (does the method rank calls the way a human
   would, even if its absolute scores are off)
