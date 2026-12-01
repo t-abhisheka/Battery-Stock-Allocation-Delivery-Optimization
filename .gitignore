@@ -1,0 +1,15 @@
+.venv/
+data/
+chrome_profile_pristine/
+chrome_profile_working/
+settings.ini
+*.pyc
+__pycache__/
+.pytest_cache/
+
+# Scratch / reference material: company portal captures, grading rubric
+# samples, old scripts, generated slide decks — never meant for the repo.
+ai_resources/
+
+# Generated student-guide PDF supplied by the course, not project output.
+*.pdf

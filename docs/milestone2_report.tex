@@ -1,0 +1,187 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{fancyvrb}
+\usepackage{parskip}
+
+\definecolor{navy}{HTML}{1B2A4A}
+\definecolor{accent}{HTML}{2E5EAA}
+\hypersetup{colorlinks=true, linkcolor=accent, urlcolor=accent}
+
+\title{\textbf{Callgrade: Automated QA Scoring for Sales Calls} \\[4pt]
+\large Milestone 2 --- Technical Checkpoint Report}
+\author{Thilina Abhisheka \\ CS5998 --- Master of Data Science \& Artificial Intelligence}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{center}
+\textbf{Demo video:} \url{https://drive.google.com/drive/folders/1AL9zxUjawYArYEHqkjsvCnsCdXasCSup?usp=sharing}
+\end{center}
+
+\section{Problem Statement}
+
+Callgrade is an end-to-end pipeline that scores real sales-call recordings from
+Homelands Group's call-center portal against an 11-criterion quality-assurance
+rubric. The project is framed as an LLM-Enhanced Application (Category~B):
+the LLM is one component among several, not the whole system. To satisfy
+the capstone guide's requirement of demonstrating at least two of five
+qualifying criteria, the project implements three independent scoring
+methods and a formal comparison framework between them, rather than a
+single LLM call wrapped in a UI.
+
+\section{System Architecture}
+
+The pipeline has five stages:
+
+\begin{enumerate}[leftmargin=*]
+  \item \textbf{Ingestion} --- Patchright-driven browser automation logs into
+        the portal, exports the call log, and downloads sampled recordings
+        over HTTP using the authenticated session.
+  \item \textbf{Audio preprocessing} --- recordings are decoded (via PyAV,
+        which bundles its own FFmpeg) and normalized to mono, 16\,kHz PCM.
+  \item \textbf{Scoring (three parallel methods)}:
+  \begin{itemize}
+    \item \textbf{Rule-based baseline (no LLM).} Energy-based voice
+          activity detection, turn segmentation, and a speaking-rate proxy
+          derived purely from signal processing. Only the three criteria with
+          a plausible audio-only signal (\emph{communication\_skills},
+          \emph{voice\_tone}, \emph{fast\_convincing}) receive a non-zero
+          score; the remaining eight, which depend on call content, are
+          scored zero by design.
+    \item \textbf{LLM-based rubric scoring.} The normalized audio is
+          uploaded to Gemini with a structured prompt requesting a full
+          transcript, tone classification for both speakers, and a score
+          for every rubric criterion.
+    \item \textbf{Hybrid method.} For the three criteria the rule-based
+          method can estimate, the hybrid method blends the rule-based and
+          LLM scores (weighted 30\% rule / 70\% LLM) and flags cases where
+          the two disagree by more than half of a criterion's maximum. All
+          other criteria pass through the LLM's score unchanged.
+  \end{itemize}
+  \item \textbf{Validation \& fallback} --- every LLM response is checked
+        against the rubric schema: out-of-range scores are clamped, a
+        reported total that does not match the sum of its own breakdown is
+        always recomputed, and invalid tone labels are defaulted. A call
+        that cannot be scored at all (missing recording, failed audio
+        decode, failed LLM call) is logged with a specific reason rather
+        than silently dropped.
+  \item \textbf{Reporting} --- results are written to a formatted Excel
+        workbook with per-call detail, a summary, and a per-agent breakdown,
+        showing all three methods side by side.
+\end{enumerate}
+
+\section{Live Pipeline Run}
+
+The full pipeline was executed against the live portal (not synthetic
+data). One run sampled 5 real calls for scoring. Three of the five
+recordings were shorter than the baseline's 20-second minimum duration and
+were excluded from the rule-based and hybrid scoring, with the specific
+reason logged for each:
+
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Call & Duration & Logged reason \\
+\midrule
+Call 1 & 18.8\,s & \texttt{audio\_prep\_failed}: below 20.0\,s minimum \\
+Call 2 & 12.7\,s & \texttt{audio\_prep\_failed}: below 20.0\,s minimum \\
+Call 3 & 6.9\,s  & \texttt{audio\_prep\_failed}: below 20.0\,s minimum \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The LLM-based method still scored two of these three, since it applies a
+different, shorter viability threshold than the audio baseline --- the gap
+between the two methods' coverage is itself a useful operational signal,
+not a defect to hide.
+
+\subsection{Method Comparison}
+
+Scores for the two calls long enough for all three methods (maximum score:
+39):
+
+\begin{center}
+\begin{tabular}{@{}lrrrl@{}}
+\toprule
+Call & Rule-based baseline & LLM-based method & Hybrid method & Note \\
+\midrule
+Call 4 & 4 & 26 & 25 & Engaged customer, location Q\&A \\
+Call 5 & 4 & 3  & 4  & Call cut off before any pitch \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+On the first call, the audio-only baseline cannot distinguish genuine
+engagement from a cut-off call --- it scores both near zero. The LLM
+correctly rewards real engagement on the first call while agreeing the
+second was too short to evaluate meaningfully. This gap is the empirical
+justification for the LLM component: it demonstrates measurably what
+content-aware scoring adds over a baseline that can only observe pacing and
+silence.
+
+\subsection{Validation in Practice}
+
+On an earlier run against two real calls, Gemini's own structured response
+reported a total score of 16 for one call while its own eleven-criterion
+breakdown summed to 18. The validation layer does not trust a model's
+self-reported total under any circumstance; it recomputes the total from
+the breakdown every time and logs the correction:
+
+\begin{footnotesize}
+\begin{Verbatim}[frame=single]
+WARNING  validation corrected the response:
+reported total_score 16 != sum of breakdown 18; using recomputed total
+\end{Verbatim}
+\end{footnotesize}
+
+\subsection{Operational Resilience}
+
+During testing, the configured Gemini model (\texttt{gemini-3.8-flash})
+returned repeated \texttt{503 Service Unavailable} responses, indicating
+capacity exhaustion on the provider's side rather than a defect in the
+pipeline. The retry-with-backoff logic already in \texttt{gemini\_client.py}
+could not fully absorb a sustained outage, so the configured model was
+switched (\texttt{gemini-3.6-flash}, then \texttt{gemini-3.5-flash-lite})
+via \texttt{settings.ini} with no code changes required, and
+\texttt{max\_retries} was increased from 4 to 6.
+
+\section{Status}
+
+\subsection{Built and verified}
+\begin{itemize}[leftmargin=*]
+  \item Rule-based, LLM-based, and hybrid scoring methods, run end to end
+        against live portal data.
+  \item Validation (clamping, total recomputation, tone defaulting) and
+        fallback (categorized unscored-call logging).
+  \item Evaluation metrics module (MAE, Spearman correlation, weighted
+        Cohen's kappa, tone accuracy/macro-F1) and an experiment runner
+        comparing methods against a gold set.
+  \item 111 automated unit tests across all pipeline modules.
+\end{itemize}
+
+\subsection{Remaining before final submission}
+\begin{itemize}[leftmargin=*]
+  \item A human-scored gold set (\texttt{data/gold/gold\_scores.csv}) to
+        run the full quantitative method comparison.
+  \item Exploratory data analysis notebooks.
+  \item Model cost/accuracy and repeat-run consistency ablations.
+  \item Reproducibility and data-privacy documentation.
+\end{itemize}
+
+\section{Conclusion}
+
+Callgrade implements three independently verifiable scoring methods over
+real production data, with a validation layer that does not take an LLM's
+output at face value and a fallback layer that accounts for every call it
+cannot score. The method comparison on real calls shows a measurable,
+quantified gap between a content-blind baseline and an LLM-based method,
+which is the central empirical claim the final report will formalize
+against a human-scored gold set.
+
+\end{document}
