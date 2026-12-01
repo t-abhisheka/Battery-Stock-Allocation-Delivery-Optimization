@@ -1,8 +1,7 @@
 """B1 baseline: rule-based rubric scoring from audio features alone (no LLM, no transcript).
 
-This is the non-LLM reference point in the method comparison (see
-PROJECT_STRUCTURE_AND_ARCHITECTURE.md, section 2.3, method B1). It consumes
-only the coarse audio statistics produced by ``baseline.audio_features``
+This is the non-LLM reference point in the method comparison (method B1).
+It consumes only the coarse audio statistics produced by ``baseline.audio_features``
 (talk ratio, silence ratio, speaking rate, duration) and turns them into a
 score for each of the 11 rubric criteria in ``src/rubric.py``.
 

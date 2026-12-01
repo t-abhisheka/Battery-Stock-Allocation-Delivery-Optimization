@@ -2,8 +2,7 @@
 of whatever Gemini's structured-output mode already enforces at the type
 level (field types/presence — structural correctness, not business rules).
 
-Covers the failure modes called out in
-PROJECT_STRUCTURE_AND_ARCHITECTURE.md's failure-handling table:
+Covers these failure modes:
 - a per-criterion score missing or above its rubric maximum (defaulted to
   0 / clamped, and flagged)
 - a reported total that doesn't match the sum of its parts (always

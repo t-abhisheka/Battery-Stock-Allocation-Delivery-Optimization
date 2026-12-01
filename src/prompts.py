@@ -1,6 +1,5 @@
 """Prompt variants (and their structured-output schemas) for the three
-methods in the comparison that call Gemini directly — see
-PROJECT_STRUCTURE_AND_ARCHITECTURE.md section 2.3:
+methods in the comparison that call Gemini directly:
 
 - B2 (naive): no rubric, no breakdown, just "score this call 0-39". Kept
   deliberately minimal — contrasting it against M1's structured output is
