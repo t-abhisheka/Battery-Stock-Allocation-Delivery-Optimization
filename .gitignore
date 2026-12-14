@@ -13,3 +13,6 @@ ai_resources/
 
 # Generated student-guide PDF supplied by the course, not project output.
 *.pdf
+
+# Private knowledge base (company-specific scoring rules and guidance).
+kb_private/

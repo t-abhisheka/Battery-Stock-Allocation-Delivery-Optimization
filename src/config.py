@@ -22,6 +22,8 @@ INTERIM_DIR = DATA_DIR / "interim"  # normalized mono WAVs, cached by recording 
 GOLD_DIR = DATA_DIR / "gold"  # human-scored gold set for evaluation/run_experiments.py
 REPORTS_DIR = DATA_DIR / "reports"
 LOGS_DIR = DATA_DIR / "logs"
+RESULTS_DIR = DATA_DIR / "results"
+SAMPLE_KB_DIR = PROJECT_ROOT / "kb_sample"
 
 # Kept as the project's old name (pre-"Callgrade" rename) on purpose:
 # changing it would make every already-stored portal password / Gemini key
@@ -60,11 +62,15 @@ DEFAULT_SETTINGS = {
         # can estimate at all. The rest of the weight goes to the LLM.
         "rule_weight": "0.3",
     },
+    "Knowledge": {
+        # Folder with the private knowledge base (01_KPIs/Scoring.md, ...).
+        "path": "kb_private",
+    },
 }
 
 
 def ensure_directories() -> None:
-    for d in (RAW_CSV_DIR, SAMPLES_DIR, RECORDINGS_DIR, INTERIM_DIR, GOLD_DIR, REPORTS_DIR, LOGS_DIR):
+    for d in (RAW_CSV_DIR, SAMPLES_DIR, RECORDINGS_DIR, INTERIM_DIR, GOLD_DIR, REPORTS_DIR, LOGS_DIR, RESULTS_DIR):
         d.mkdir(parents=True, exist_ok=True)
 
 
@@ -74,6 +80,11 @@ def load_settings() -> configparser.ConfigParser:
     if SETTINGS_FILE.exists():
         config.read(SETTINGS_FILE)
     return config
+
+
+def knowledge_dir(override: str | None = None) -> Path:
+    path = Path(override or load_settings().get("Knowledge", "path", fallback="kb_private"))
+    return path if path.is_absolute() else PROJECT_ROOT / path
 
 
 def save_settings(config: configparser.ConfigParser) -> None:
