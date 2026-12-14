@@ -93,3 +93,80 @@ def test_missing_recording_is_recorded_not_raised(tmp_path):
     rec = run_scoring.score_one(row, "B1", k, client=None, model="audio", run="1", settings=_S())
     assert rec["ok"] is False and rec["reason"] == "recording_not_found"
     assert rec["id"] == "1" and rec["grades"] == {}
+
+
+def test_failed_llm_call_is_retried_on_rerun(tmp_path):
+    out = tmp_path / "r.jsonl"
+    results.append(out, {"id": "1", "ok": False, "reason": "llm_call_failed"})
+    results.append(out, {"id": "2", "ok": False, "reason": "audio_prep_failed"})
+    seen = []
+
+    def scorer(row):
+        seen.append(row.id)
+        return _ok(row)
+
+    run_scoring.score_calls(_rows("1", "2"), "M1", out, scorer)
+    assert seen == ["1"]
+    assert results.load(out)["1"]["ok"] is True
+
+
+def test_load_rows_empty_agent_is_empty_string(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "RECORDINGS_DIR", tmp_path)
+    csv = tmp_path / "w.csv"
+    csv.write_text("Id,Agent,RecordingFile\n1,,a.wav\n2,A2,b.wav\n", encoding="utf-8")
+    rows = run_scoring.load_rows(csv)
+    assert [r.agent for r in rows] == ["", "A2"]
+
+
+def _good_raw(k):
+    return {
+        "grades": {f"kpi_{x.number}": {"level": x.levels[-1], "evidence": "e"} for x in k.kpis},
+        "do_not_score": "none", "special_cases": [], "transcript": "hi",
+    }
+
+
+@pytest.fixture
+def gem(tmp_path, wav_30s, monkeypatch):
+    monkeypatch.setattr(config, "RECORDINGS_DIR", wav_30s.parent)
+    monkeypatch.setattr(config, "INTERIM_DIR", tmp_path / "interim")
+    calls = []
+    k = load_knowledge(config.SAMPLE_KB_DIR)
+    state = {"raw": _good_raw(k)}
+
+    def fake(client, audio_path, k, method, **kw):
+        calls.append((audio_path, method, kw))
+        return state["raw"]
+
+    monkeypatch.setattr(run_scoring.gemini_client, "evaluate", fake)
+    return k, calls, state, CallRow("1", "A1", wav_30s)
+
+
+def test_m3_sends_original_recording_with_features(gem, tmp_path):
+    k, calls, _, row = gem
+    rec = run_scoring.score_one(row, "M3", k, client=None, model="m", run="1", settings=_S())
+    assert rec["ok"] and rec["features"] and rec["transcript"] == "hi"
+    path, method, kw = calls[0]
+    assert path == row.recording and method == "M3" and kw["features_text"]
+
+
+@pytest.mark.parametrize("method", ["B2", "M1", "M2"])
+def test_gemini_methods_skip_wav_cache(gem, tmp_path, method):
+    k, calls, _, row = gem
+    rec = run_scoring.score_one(row, method, k, client=None, model="m", run="1", settings=_S())
+    assert rec["ok"] and rec["features"] is None and calls[0][2]["features_text"] is None
+    assert not (tmp_path / "interim").exists()
+
+
+def test_invalid_answer_is_llm_response_invalid(gem):
+    k, _, state, row = gem
+    state["raw"] = {"grades": None}
+    rec = run_scoring.score_one(row, "M1", k, client=None, model="m", run="1", settings=_S())
+    assert rec["ok"] is False and rec["reason"] == "llm_response_invalid"
+
+
+@pytest.mark.parametrize("method", ["M1", "M3"])
+def test_gemini_missing_recording(gem, tmp_path, method):
+    k, calls, _, _ = gem
+    row = CallRow("1", "A1", tmp_path / "nope.wav")
+    rec = run_scoring.score_one(row, method, k, client=None, model="m", run="1", settings=_S())
+    assert rec["reason"] == "recording_not_found" and not calls

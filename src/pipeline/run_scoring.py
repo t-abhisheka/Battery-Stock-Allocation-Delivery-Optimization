@@ -30,7 +30,7 @@ class CallRow:
 def load_rows(csv_path: Path) -> list[CallRow]:
     df = pd.read_csv(csv_path, dtype=str)
     return [
-        CallRow(r["Id"], r.get("Agent") or "", config.RECORDINGS_DIR / r["RecordingFile"])
+        CallRow(r["Id"], r["Agent"] if pd.notna(r.get("Agent")) else "", config.RECORDINGS_DIR / r["RecordingFile"])
         for _, r in df.iterrows()
         if pd.notna(r.get("RecordingFile"))
     ]
@@ -80,7 +80,7 @@ def score_one(row: CallRow, method: str, k, *, client, model: str, run, settings
         if method == "M3":
             wav = _normalized_wav(row, min_dur)
             feats = audio_features.extract_features(wav)
-            audio = wav
+            audio = row.recording  # same file as M1: only the features text differs
         elif not row.recording.exists():
             raise AudioPrepError(UnscoredReason.RECORDING_NOT_FOUND, str(row.recording))
         else:
@@ -108,7 +108,8 @@ def score_calls(rows, method, out_path: Path, scorer: Callable[[CallRow], dict],
     counts = {"scored": 0, "skipped": 0, "failed": 0}
     # shortcut: sequential scoring, add a thread pool with a write lock if runs over 200 calls get slow
     for row in rows:
-        if row.id in done:
+        # failed LLM calls are retried: the new record is appended and load keeps the latest per id
+        if row.id in done and done[row.id].get("reason") != UnscoredReason.LLM_CALL_FAILED.value:
             counts["skipped"] += 1
             continue
         try:
