@@ -13,8 +13,8 @@ Pipeline:
    shorter than MIN_PAUSE_SEC so a single sentence isn't split into many
    turns.
 3. Speaker-turn heuristic — alternate turns between Agent/Customer,
-   starting with the Agent (these are Homelands sales calls, where the
-   agent opens with the greeting). This is a weak proxy, not real speaker
+   starting with the Agent (sales calls, where the
+   agent opens the call). This is a weak proxy, not real speaker
    diarization, and is the main limitation to call out when comparing B1
    against methods that have the real transcript.
 4. Speaking-rate proxy — count syllable-like envelope peaks in the agent's
@@ -24,11 +24,38 @@ Pipeline:
 from __future__ import annotations
 
 import wave
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-from src.baseline.rule_scorer import AudioFeatures
+
+@dataclass
+class AudioFeatures:
+    """Coarse per-call audio statistics.
+
+    talk_ratio: fraction of the call duration that is speech (either side).
+    agent_talk_ratio: fraction of speech time attributed to the agent (0-1).
+    silence_ratio: fraction of the call duration that is silence.
+    speaking_rate_wps: agent speaking rate in words (or syllables) per second;
+        0.0 if not estimated.
+    duration_sec: total call duration in seconds.
+    """
+
+    duration_sec: float
+    talk_ratio: float
+    agent_talk_ratio: float
+    silence_ratio: float
+    speaking_rate_wps: float = 0.0
+
+
+def features_text(f: AudioFeatures) -> str:
+    return (
+        f"duration_sec={f.duration_sec:.2f}, talk_ratio={f.talk_ratio:.2f}, "
+        f"agent_talk_ratio={f.agent_talk_ratio:.2f}, silence_ratio={f.silence_ratio:.2f}, "
+        f"speaking_rate_wps={f.speaking_rate_wps:.2f}"
+    )
+
 
 FRAME_MS = 25.0
 HOP_MS = 10.0

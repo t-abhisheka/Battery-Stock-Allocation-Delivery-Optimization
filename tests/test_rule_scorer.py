@@ -1,63 +1,42 @@
-from src.baseline.rule_scorer import AudioFeatures, score_call
-from src.rubric import MAX_TOTAL_SCORE, RUBRIC_CRITERIA
+import pytest
 
-CRITERION_NAMES = {c["name"] for c in RUBRIC_CRITERIA}
-CONTENT_ONLY_CRITERIA = CRITERION_NAMES - {
-    "communication_skills",
-    "voice_tone",
-    "fast_convincing",
-}
+from src import config
+from src.baseline.audio_features import AudioFeatures, features_text
+from src.baseline.rule_scorer import grade_call
+from src.scoring.knowledge import load_knowledge
 
-
-def test_breakdown_covers_every_rubric_criterion():
-    features = AudioFeatures(duration_sec=180, talk_ratio=0.8, agent_talk_ratio=0.6, silence_ratio=0.1)
-    result = score_call(features)
-    assert set(result.score_breakdown) == CRITERION_NAMES
+K = load_knowledge(config.SAMPLE_KB_DIR)
+BALANCED = AudioFeatures(duration_sec=180, talk_ratio=0.8, agent_talk_ratio=0.6, silence_ratio=0.1, speaking_rate_wps=2.5)
 
 
-def test_total_is_recomputed_from_breakdown():
-    features = AudioFeatures(duration_sec=180, talk_ratio=0.8, agent_talk_ratio=0.6, silence_ratio=0.1)
-    result = score_call(features)
-    assert result.total_score == sum(result.score_breakdown.values())
+def test_only_audio_kpis_graded():
+    assert set(grade_call(BALANCED, K)) == {5, 6, 9}
 
 
-def test_content_only_criteria_are_always_zero():
-    for features in [
-        AudioFeatures(duration_sec=10, talk_ratio=0.1, agent_talk_ratio=0.1, silence_ratio=0.9),
-        AudioFeatures(duration_sec=600, talk_ratio=0.95, agent_talk_ratio=0.9, silence_ratio=0.02, speaking_rate_wps=3.0),
-    ]:
-        result = score_call(features)
-        for name in CONTENT_ONLY_CRITERIA:
-            assert result.score_breakdown[name] == 0
+def test_two_level_kpi_caps_at_top_level():
+    assert grade_call(BALANCED, K)[5] == "Satisfied"  # index 2, only 2 levels
 
 
-def test_balanced_conversation_scores_full_communication_skills():
-    features = AudioFeatures(duration_sec=180, talk_ratio=0.8, agent_talk_ratio=0.6, silence_ratio=0.1)
-    result = score_call(features)
-    assert result.score_breakdown["communication_skills"] == 3
+def test_three_level_kpi_reaches_top():
+    assert grade_call(BALANCED, K)[9] == "Excellent"
 
 
-def test_agent_monologue_scores_low_communication_skills():
-    features = AudioFeatures(duration_sec=180, talk_ratio=0.8, agent_talk_ratio=0.98, silence_ratio=0.1)
-    result = score_call(features)
-    assert result.score_breakdown["communication_skills"] == 1
+def test_silent_call_fails_every_audio_kpi():
+    silent = AudioFeatures(duration_sec=30, talk_ratio=0, agent_talk_ratio=0, silence_ratio=1.0)
+    assert set(grade_call(silent, K).values()) == {"Poor"}
 
 
-def test_fast_paced_low_silence_call_scores_full_fast_convincing():
-    features = AudioFeatures(duration_sec=120, talk_ratio=0.9, agent_talk_ratio=0.6, silence_ratio=0.05, speaking_rate_wps=2.5)
-    result = score_call(features)
-    assert result.score_breakdown["fast_convincing"] == 4
+@pytest.mark.parametrize("agent,idx", [(0.45, 2), (0.75, 2), (0.30, 1), (0.85, 1), (0.29, 0), (0.86, 0)])
+def test_talk_balance_thresholds(agent, idx):
+    f = AudioFeatures(duration_sec=60, talk_ratio=0.8, agent_talk_ratio=agent, silence_ratio=0.1)
+    assert grade_call(f, K)[5] == K.kpis[4].levels[min(idx, 1)]
 
 
-def test_scores_never_exceed_rubric_max_or_go_negative():
-    for criterion in RUBRIC_CRITERIA:
-        max_score = criterion["max_score"]
-        features = AudioFeatures(duration_sec=120, talk_ratio=0.9, agent_talk_ratio=0.6, silence_ratio=0.05, speaking_rate_wps=2.5)
-        score = score_call(features).score_breakdown[criterion["name"]]
-        assert 0 <= score <= max_score
+def test_pace_middle_level():
+    f = AudioFeatures(duration_sec=60, talk_ratio=0.8, agent_talk_ratio=0.6, silence_ratio=0.25, speaking_rate_wps=3)
+    assert grade_call(f, K)[9] == "Satisfied"
 
 
-def test_total_score_within_rubric_bounds():
-    features = AudioFeatures(duration_sec=180, talk_ratio=0.8, agent_talk_ratio=0.6, silence_ratio=0.1, speaking_rate_wps=2.5)
-    result = score_call(features)
-    assert 0 <= result.total_score <= MAX_TOTAL_SCORE
+def test_features_text_format():
+    assert "silence_ratio=0.10" in features_text(BALANCED)
+    assert features_text(BALANCED).startswith("duration_sec=180.00, talk_ratio=0.80")
