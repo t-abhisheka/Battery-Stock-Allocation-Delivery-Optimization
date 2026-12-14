@@ -1,210 +1,178 @@
-"""Runs every implemented scoring method against the human gold set and
-produces a side-by-side comparison table (MAE, Spearman, weighted kappa,
-tone accuracy/macro-F1) using evaluation/metrics.py.
+"""Compare scoring methods with the human grades.
 
-B1 (rule-based baseline), M1 (LLM rubric scoring) and M3 (hybrid) all come
-from a single hybrid_*.csv (chaining transcribe -> score-baseline ->
-score-hybrid). B2 (naive LLM prompt) and M2 (transcribe-then-score) are
-produced separately by `score-naive`/`score-transcribe-then-score` (they're
-not part of the real pipeline — see gemini_client.py's module docstring —
-so they're not in hybrid_*.csv). The A1 (cheap vs. strong model) and A2
-(repeat-run consistency) ablations are just re-runs of an existing method
-with a different model/seed, so they need no new code here — just running
-one of the methods above twice and comparing the two result CSVs.
-
-Default usage:
-
-    python -m src.evaluation.run_experiments --gold data/gold/gold_scores.csv
-
-which reads the latest hybrid_*.csv (or baseline_*.csv, for B1/M1 only) for
-B1/M1/M3, and the latest naive_*.csv/m2_*.csv (if present) for B2/M2, all
-from data/samples, automatically.
-
-The gold CSV is a flat, human-filled spreadsheet: one row per call, with
-an Id column matching the pipeline's call Id, one column per rubric
-criterion (src/rubric.py), a TotalScore column, and CustomerTone/AgentTone
-columns. --write-gold-template writes an empty one with the right headers.
+Reads the human grades CSV (`gold_columns`), joins them with each method's
+JSONL result file, and builds the comparison tables in `evaluate_all`.
+Tables hold only Ids, method names, KPI names and numbers.
 """
 from __future__ import annotations
 
-import argparse
-import json
-import math
-import sys
+import re
 from pathlib import Path
 
 import pandas as pd
+from sklearn.metrics import f1_score
 
-from src import config
-from src.evaluation.metrics import CRITERION_NAMES, evaluate_method
-from src.logging_setup import setup_logging
+from src import config, results
+from src.evaluation.metrics import bootstrap_ci, confusion, kpi_metrics, majority_levels, total_metrics
+from src.scoring.knowledge import Knowledge, load_knowledge
+from src.scoring.points import score
 
-logger = setup_logging()
-
-GOLD_COLUMNS = ["Id"] + CRITERION_NAMES + ["TotalScore", "CustomerTone", "AgentTone"]
-
-# method_name -> (score_breakdown_col, total_col, customer_tone_col, agent_tone_col).
-# A None score_breakdown_col means that method never produces a breakdown
-# at all (B2 is a naive "just give me a number" prompt) — its per-criterion
-# MAE comes out nan rather than erroring. A None tone column means that
-# method never classifies tone at all (B1 is audio-features-only).
-METHOD_COLUMN_MAP: dict[str, tuple[str | None, str, str | None, str | None]] = {
-    "B1": ("BaselineScoreBreakdown", "BaselineTotalScore", None, None),
-    "B2": (None, "NaiveTotalScore", None, None),
-    "M1": ("ScoreBreakdown", "TotalScore", "CustomerTone", "AgentTone"),
-    "M2": ("M2ScoreBreakdown", "M2TotalScore", "M2CustomerTone", "M2AgentTone"),
-    "M3": ("HybridScoreBreakdown", "HybridTotalScore", "CustomerTone", "AgentTone"),
-}
+NAN = float("nan")
+NA = "N/A"
+TONES = ("customer_tone", "agent_tone")
 
 
-def write_gold_template(path: Path) -> None:
+class GoldError(Exception):
+    pass
+
+
+def gold_columns(k: Knowledge) -> list[str]:
+    return ["Id", *[f"kpi_{p.number}" for p in k.kpis], "do_not_score", "special_cases", *TONES]
+
+
+def write_gold_template(path: Path, k: Knowledge) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(columns=GOLD_COLUMNS).to_csv(path, index=False)
+    pd.DataFrame(columns=gold_columns(k)).to_csv(path, index=False)
 
 
-def _load_predictions(path: Path, method_name: str) -> pd.DataFrame:
-    """Normalizes one method's pipeline-output CSV into the
-    Id/TotalScore/<criteria>/[CustomerTone/AgentTone] shape
-    evaluate_method() expects, expanding its JSON score-breakdown column
-    into one column per criterion. Rows with no total score (unscored
-    calls) are dropped."""
-    score_breakdown_col, total_col, customer_tone_col, agent_tone_col = METHOD_COLUMN_MAP[method_name]
-    df = pd.read_csv(path, dtype={"Id": str})
-    if total_col not in df.columns or (score_breakdown_col and score_breakdown_col not in df.columns):
-        raise ValueError(
-            f"{path} has no '{score_breakdown_col}'/'{total_col}' columns — wrong file for method {method_name}?"
-        )
-
-    out = pd.DataFrame({"Id": df["Id"], "TotalScore": df[total_col]})
-    if score_breakdown_col:
-        breakdown = df[score_breakdown_col].apply(lambda raw: json.loads(raw) if pd.notna(raw) else {})
-        for name in CRITERION_NAMES:
-            out[name] = breakdown.apply(lambda d, n=name: d.get(n))
-    else:
-        for name in CRITERION_NAMES:
-            out[name] = float("nan")
-    if customer_tone_col and customer_tone_col in df.columns:
-        out["CustomerTone"] = df[customer_tone_col]
-    if agent_tone_col and agent_tone_col in df.columns:
-        out["AgentTone"] = df[agent_tone_col]
-    return out.dropna(subset=["TotalScore"])
+def load_gold(path: Path, k: Knowledge) -> pd.DataFrame:
+    df = pd.read_csv(path, dtype=str, keep_default_na=False)
+    missing = [c for c in gold_columns(k) if c not in df.columns]
+    if missing:
+        raise GoldError(f"{Path(path).name} is missing column(s): {', '.join(missing)}")
+    df["Id"] = df["Id"].str.strip()
+    if df["Id"].duplicated().any():
+        raise GoldError(f"Id {df['Id'][df['Id'].duplicated()].iloc[0]} appears twice.")
+    df["do_not_score"] = df["do_not_score"].str.strip().replace({"": "none"})
+    for _, row in df.iterrows():
+        for p in k.kpis:
+            cell, allowed = row[f"kpi_{p.number}"].strip(), (*p.levels, NA)
+            if cell == "" and row["do_not_score"] != "none":
+                continue
+            if cell not in allowed:
+                raise GoldError(f"Id {row['Id']}: kpi_{p.number} is '{cell}'. Allowed: {', '.join(allowed)}.")
+    return df
 
 
-def _round_or_none(value: float, ndigits: int = 3):
-    return None if value is None or (isinstance(value, float) and math.isnan(value)) else round(value, ndigits)
+def check_leakage(gold_ids: list[str], k: Knowledge) -> list[str]:
+    texts = [k.guide, *[text for _, text in k.reference]]
+    return [i for i in gold_ids if any(re.search(rf"\b{re.escape(i)}\b", t) for t in texts)]
 
 
-def run_experiments(gold_path: Path, method_sources: dict[str, Path]) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Returns (summary_df, per_criterion_mae_df): one row per method in
-    each, joined against the gold set by Id. A method's unscored calls are
-    dropped before joining, and a method missing from an input file is
-    skipped with a warning rather than failing the whole run, so each
-    method's N may differ."""
-    gold = pd.read_csv(gold_path, dtype={"Id": str})
-    missing_gold_cols = set(GOLD_COLUMNS) - set(gold.columns)
-    if missing_gold_cols:
-        raise ValueError(f"{gold_path} is missing expected column(s): {sorted(missing_gold_cols)}")
-
-    summary_rows = []
-    per_criterion_rows = []
-    for method_name, path in method_sources.items():
-        try:
-            predicted = _load_predictions(path, method_name)
-        except ValueError as e:
-            logger.warning(f"{method_name}: {e}, skipping.")
-            continue
-
-        common_ids = gold["Id"][gold["Id"].isin(predicted["Id"])]
-        if common_ids.empty:
-            logger.warning(f"{method_name}: no overlapping Id between gold ({gold_path}) and {path}, skipping.")
-            continue
-
-        gold_subset = gold[gold["Id"].isin(common_ids)].sort_values("Id").reset_index(drop=True)
-        predicted_subset = predicted[predicted["Id"].isin(common_ids)].drop_duplicates("Id").sort_values("Id").reset_index(drop=True)
-
-        result = evaluate_method(gold_subset, predicted_subset, method_name)
-        summary_rows.append(
-            {
-                "Method": result.method_name,
-                "N": result.n_calls,
-                "Total MAE": round(result.total_mae, 2),
-                "Spearman rho": _round_or_none(result.total_spearman_rho),
-                "Spearman p": _round_or_none(result.total_spearman_p, 4),
-                "Weighted kappa": _round_or_none(result.total_weighted_kappa),
-                "Customer tone acc": _round_or_none(result.customer_tone_accuracy),
-                "Customer tone F1": _round_or_none(result.customer_tone_macro_f1),
-                "Agent tone acc": _round_or_none(result.agent_tone_accuracy),
-                "Agent tone F1": _round_or_none(result.agent_tone_macro_f1),
-            }
-        )
-        for criterion, value in result.per_criterion_mae.items():
-            per_criterion_rows.append({"Method": method_name, "Criterion": criterion, "MAE": round(value, 2)})
-
-    summary_df = pd.DataFrame(summary_rows)
-    per_criterion_df = pd.DataFrame(per_criterion_rows)
-    return summary_df, per_criterion_df
+def check_fingerprints(methods: dict[str, dict[str, dict]], k: Knowledge) -> list[str]:
+    return [m for m, recs in methods.items() if any(r.get("kb_fingerprint") != k.fingerprint for r in recs.values())]
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--gold", help=f"Path to the gold CSV (default: {config.GOLD_DIR / 'gold_scores.csv'})")
-    parser.add_argument("--input", help="Path to a hybrid_*.csv or baseline_*.csv (default: latest in data/samples)")
-    parser.add_argument("--output", help="Where to save the comparison CSV (default: data/reports/method_comparison.csv)")
-    parser.add_argument("--write-gold-template", metavar="PATH", help="Write an empty gold-set CSV with the right headers to PATH and exit")
-    args = parser.parse_args()
-
-    config.ensure_directories()
-
-    if args.write_gold_template:
-        write_gold_template(Path(args.write_gold_template))
-        logger.info(f"Wrote gold-set template -> {args.write_gold_template}")
-        return
-
-    gold_path = Path(args.gold) if args.gold else config.GOLD_DIR / "gold_scores.csv"
-    if not gold_path.exists():
-        logger.error(f"Gold set not found: {gold_path}. Use --write-gold-template to create a blank one to fill in.")
-        sys.exit(1)
-
-    input_path = Path(args.input) if args.input else None
-    if input_path is None:
-        candidates = sorted(config.SAMPLES_DIR.glob("hybrid_*.csv")) or sorted(config.SAMPLES_DIR.glob("baseline_*.csv"))
-        if not candidates:
-            logger.error("No hybrid_*.csv or baseline_*.csv found in data/samples. Run the pipeline through at least `score-baseline` first.")
-            sys.exit(1)
-        input_path = candidates[-1]
-
-    logger.info(f"Gold set: {gold_path}")
-    logger.info(f"Predictions (B1/M1/M3): {input_path}")
-    method_sources = {name: input_path for name in ("B1", "M1", "M3")}
-
-    # B2/M2 aren't part of the real pipeline (gemini_client.py's module
-    # docstring explains why), so they live in their own files and are only
-    # included if those files exist.
-    naive_candidates = sorted(config.SAMPLES_DIR.glob("naive_*.csv"))
-    if naive_candidates:
-        method_sources["B2"] = naive_candidates[-1]
-        logger.info(f"Predictions (B2): {naive_candidates[-1]}")
-    m2_candidates = sorted(config.SAMPLES_DIR.glob("m2_*.csv"))
-    if m2_candidates:
-        method_sources["M2"] = m2_candidates[-1]
-        logger.info(f"Predictions (M2): {m2_candidates[-1]}")
-
-    summary_df, per_criterion_df = run_experiments(gold_path, method_sources)
-
-    if summary_df.empty:
-        logger.error("No method produced any overlap with the gold set — nothing to report.")
-        sys.exit(1)
-
-    logger.info("\n" + summary_df.to_string(index=False))
-
-    output_path = Path(args.output) if args.output else config.REPORTS_DIR / "method_comparison.csv"
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    summary_df.to_csv(output_path, index=False)
-    per_criterion_path = output_path.with_name(output_path.stem + "_per_criterion.csv")
-    per_criterion_df.to_csv(per_criterion_path, index=False)
-    logger.info(f"Saved -> {output_path}")
-    logger.info(f"Saved -> {per_criterion_path}")
+def _mean(xs) -> float:
+    xs = [x for x in xs if x == x]
+    return sum(xs) / len(xs) if xs else NAN
 
 
-if __name__ == "__main__":
-    main()
+def _ci(ids: list[str], stat) -> tuple[float, float]:
+    return bootstrap_ci(ids, stat) if ids else (NAN, NAN)
+
+
+def _mean_acc(hit: dict, kpis: list[int], sample: list[str]) -> float:
+    return _mean([_mean([float(hit[n][i]) for i in sample if i in hit[n]]) for n in kpis])
+
+
+def _empty(columns: list[str]) -> pd.DataFrame:
+    return pd.DataFrame(columns=columns)
+
+
+def _tone(ok: dict, G: dict, field: str) -> tuple[float, float]:
+    ids = [i for i in ok if i in G and G[i][field]]
+    if not ids:
+        return NAN, NAN
+    g, p = [G[i][field] for i in ids], [str(ok[i].get(field) or "") for i in ids]
+    return _mean([a == b for a, b in zip(g, p)]), float(f1_score(g, p, average="macro", zero_division=0))
+
+
+def evaluate_all(gold: pd.DataFrame, methods: dict[str, dict[str, dict]], k: Knowledge,
+                 second_grader: pd.DataFrame | None = None) -> dict[str, pd.DataFrame]:
+    levels = {p.number: p.levels for p in k.kpis}
+    G = gold.set_index("Id").to_dict("index")
+    scored = sorted(i for i, r in G.items() if r["do_not_score"] == "none")
+    gg = {i: {n: G[i][f"kpi_{n}"] for n in levels} for i in scored}
+    specials = {i: [s.strip() for s in G[i]["special_cases"].split(";") if s.strip()] for i in scored}
+
+    def kpi_row(name, n, ids, pred):
+        r = kpi_metrics([gg[i][n] for i in ids], [pred[i] for i in ids], levels[n])
+        hit = {i: gg[i][n] == pred[i] for i in ids}
+        lo, hi = _ci(ids, lambda s: _mean([float(hit[i]) for i in s]))
+        return {"method": name, "kpi": f"kpi_{n}", **r, "accuracy_lo": lo, "accuracy_hi": hi}
+
+    summary, per_kpi, tables, prep = [], [], {}, {}
+    for name, recs in methods.items():
+        ok = {i: r for i, r in recs.items() if r.get("ok")}
+        ids = [i for i in scored if i in ok and ok[i]["do_not_score"] == "none"]
+        kpis = sorted({int(n) for r in ok.values() for n in r["grades"]})  # B1: audio KPIs only
+        preds = {n: {i: ok[i]["grades"][str(n)] for i in ids if str(n) in ok[i]["grades"]} for n in kpis}
+        hit = {n: {i: gg[i][n] == p for i, p in preds[n].items()} for n in kpis}
+        prep[name] = (ids, hit, kpis)
+        rows = [kpi_row(name, n, list(preds[n]), preds[n]) for n in kpis]
+        per_kpi += rows
+        for n in kpis:
+            i_n = list(preds[n])
+            tables[f"confusion_{name}_kpi_{n}"] = confusion([gg[i][n] for i in i_n], [preds[n][i] for i in i_n], levels[n])
+
+        tids = [i for i in ids if ok[i].get("points")]
+        tot = (total_metrics([score(k, gg[i], specials[i])["total"] for i in tids], [ok[i]["points"]["total"] for i in tids])
+               if tids else {"exact": NAN, "mae": NAN})
+        both = [i for i in ok if i in G]
+        lo, hi = _ci(ids, lambda s: _mean_acc(hit, kpis, s))
+        summary.append({
+            "method": name, "N": len(ids), "failure_rate": sum(not r.get("ok") for r in recs.values()) / len(recs) if recs else NAN,
+            "mean_accuracy": _mean_acc(hit, kpis, ids), "mean_accuracy_lo": lo, "mean_accuracy_hi": hi,
+            "mean_kappa": _mean([r["kappa"] for r in rows]),
+            "total_exact": tot["exact"], "total_mae": tot["mae"],
+            "dns_agreement": _mean([(G[i]["do_not_score"] != "none") == (ok[i]["do_not_score"] != "none") for i in both]),
+            **{f"{t}_{m}": v for t in TONES for m, v in zip(("accuracy", "macro_f1"), _tone(ok, G, t))},
+        })
+
+    maj = majority_levels([gg[i] for i in scored])
+    per_kpi += [kpi_row("Majority", n, scored, {i: maj[n] for i in scored}) for n in levels if n in maj]
+    if second_grader is not None:
+        H = second_grader.set_index("Id").to_dict("index")
+        both = [i for i in scored if i in H and H[i]["do_not_score"] == "none"]
+        per_kpi += [kpi_row("Human2", n, both, {i: H[i][f"kpi_{n}"] for i in both}) for n in levels]
+
+    diffs = []
+    m1s = [m for m in methods if m.startswith("M1_")]
+    for a in m1s:
+        for b in (m for m in methods if m not in m1s):
+            ids = sorted(set(prep[a][0]) & set(prep[b][0]))
+            ks = sorted(set(prep[a][2]) & set(prep[b][2]))
+            stat = lambda s: _mean_acc(prep[a][1], ks, s) - _mean_acc(prep[b][1], ks, s)  # one stat: same resamples
+            lo, hi = _ci(ids, stat)
+            diffs.append({"method": a, "other": b, "N": len(ids), "difference": stat(ids), "lo": lo, "hi": hi})
+
+    dis_cols = ["Id", "kpi", "B1", "M1"]
+    b1 = next((m for m in methods if m.startswith("B1_")), None)
+    dis = []
+    if b1 and m1s:
+        rb, rm = methods[b1], methods[m1s[0]]
+        for i in sorted(rb):
+            if rb[i].get("ok") and rm.get(i, {}).get("ok"):
+                dis += [{"Id": i, "kpi": f"kpi_{n}", "B1": g, "M1": rm[i]["grades"][n]}
+                        for n, g in rb[i]["grades"].items() if n in rm[i]["grades"] and rm[i]["grades"][n] != g]
+    return {"summary": pd.DataFrame(summary), "per_kpi": pd.DataFrame(per_kpi),
+            "differences": pd.DataFrame(diffs, columns=["method", "other", "N", "difference", "lo", "hi"]),
+            "disagreements": pd.DataFrame(dis, columns=dis_cols), **tables}
+
+
+def evaluate(kb: str | None, gold_path: Path, result_paths: list[Path], second_path: Path | None = None) -> dict:
+    k = load_knowledge(config.knowledge_dir(kb))
+    gold = load_gold(gold_path, k)
+    second = load_gold(second_path, k) if second_path else None
+    methods = {p.stem: results.load(p) for p in sorted(result_paths)}
+    if bad := check_fingerprints(methods, k):
+        raise SystemExit(f"These result files were made with a different knowledge base: {', '.join(bad)}. Score again.")
+    if leaked := check_leakage(list(gold["Id"]), k):
+        raise SystemExit(f"Graded call Ids appear in the knowledge base text: {', '.join(leaked)}. Remove them first.")
+    tables = evaluate_all(gold, methods, k, second)
+    out = config.REPORTS_DIR / "evaluation"
+    out.mkdir(parents=True, exist_ok=True)
+    for name, df in tables.items():
+        df.to_csv(out / f"{name}.csv", index=name.startswith("confusion_"))
+    return tables

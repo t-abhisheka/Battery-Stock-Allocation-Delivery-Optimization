@@ -921,6 +921,32 @@ def cmd_score(args: argparse.Namespace) -> None:
     print(f"output: {out_path}")
 
 
+def cmd_write_gold_template(args: argparse.Namespace) -> None:
+    from src.evaluation import run_experiments
+    from src.scoring.knowledge import load_knowledge
+
+    path = Path(args.path) if args.path else config.GOLD_DIR / "grades.csv"
+    if path.exists():
+        logger.error(f"{path} already exists. It may hold human grades, so it is not overwritten.")
+        sys.exit(1)
+    run_experiments.write_gold_template(path, load_knowledge(config.knowledge_dir(args.kb)))
+    print(f"template: {path}")
+
+
+def cmd_evaluate(args: argparse.Namespace) -> None:
+    from src.evaluation import run_experiments
+
+    paths = [Path(p) for p in args.results] if args.results else sorted(config.RESULTS_DIR.glob("*.jsonl"))
+    if not paths:
+        logger.error("No result files found. Run `score` first.")
+        sys.exit(1)
+    gold = Path(args.gold) if args.gold else config.GOLD_DIR / "grades.csv"
+    second = Path(args.second_grader) if args.second_grader else None
+    tables = run_experiments.evaluate(args.kb, gold, paths, second)
+    print(tables["summary"].to_string(index=False))
+    print(f"tables: {config.REPORTS_DIR / 'evaluation'}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="callgrade")
     subparsers = parser.add_subparsers(dest="command", required=False)
@@ -1023,6 +1049,18 @@ def build_parser() -> argparse.ArgumentParser:
     score_parser.add_argument("--kb", help="Knowledge base folder (default: settings.ini)")
     score_parser.add_argument("--limit", type=int, help="Score only the first N calls")
     score_parser.set_defaults(func=cmd_score)
+
+    gold_parser = subparsers.add_parser("write-gold-template", help="Write an empty human-grades CSV")
+    gold_parser.add_argument("--kb", help="Knowledge base folder (default: settings.ini)")
+    gold_parser.add_argument("--path", help="Output path (default: data/gold/grades.csv)")
+    gold_parser.set_defaults(func=cmd_write_gold_template)
+
+    eval_parser = subparsers.add_parser("evaluate", help="Compare result files with the human grades")
+    eval_parser.add_argument("--kb", help="Knowledge base folder (default: settings.ini)")
+    eval_parser.add_argument("--gold", help="Human grades CSV (default: data/gold/grades.csv)")
+    eval_parser.add_argument("--results", nargs="+", help="Result .jsonl files (default: all in data/results)")
+    eval_parser.add_argument("--second-grader", dest="second_grader", help="Second human's grades CSV")
+    eval_parser.set_defaults(func=cmd_evaluate)
 
     report_parser = subparsers.add_parser("build-report", help="Build the final Excel report from evaluated calls")
     report_parser.add_argument("--input", help="Path to an evaluated_*.csv (default: latest in data/samples)")
