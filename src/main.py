@@ -864,30 +864,47 @@ def cmd_score_hybrid(args: argparse.Namespace) -> None:
 
 
 def cmd_build_report(args: argparse.Namespace) -> None:
-    from src import report
+    from src import report, results
+    from src.scoring.knowledge import load_knowledge
 
     config.ensure_directories()
+    path = Path(args.results)
+    output = Path(args.output) if args.output else config.REPORTS_DIR / f"report_{path.stem}.xlsx"
+    report.build_report(results.load(path), load_knowledge(config.knowledge_dir(args.kb)), output)
+    print(f"report: {output}")
 
+
+def cmd_demo(args: argparse.Namespace) -> None:
+    """Show the scoring stages for the first few calls (resumable, files under run 'demo')."""
+    from functools import partial
+
+    from src import demo, gemini_client, results
+    from src.evaluation import run_experiments
+    from src.pipeline import run_scoring
+    from src.scoring.knowledge import load_knowledge
+
+    config.ensure_directories()
+    settings = config.load_settings()
+    k = load_knowledge(config.knowledge_dir(args.kb))
     input_path = Path(args.input) if args.input else None
     if input_path is None:
-        candidates = (
-            sorted(config.SAMPLES_DIR.glob("hybrid_*.csv"))
-            or sorted(config.SAMPLES_DIR.glob("baseline_*.csv"))
-            or sorted(config.SAMPLES_DIR.glob("evaluated_*.csv"))
-        )
+        candidates = sorted(config.SAMPLES_DIR.glob("with_recordings_*.csv"))
         if not candidates:
-            logger.error(
-                "No hybrid_*.csv, baseline_*.csv, or evaluated_*.csv found in data/samples. "
-                "Run `transcribe` (and optionally `score-baseline`/`score-hybrid`) first."
-            )
+            logger.error("No with_recordings_*.csv found in data/samples.")
             sys.exit(1)
-        input_path = candidates[-1]
-
-    logger.info(f"Loading: {input_path}")
-    df = pd.read_csv(input_path)
-
-    output_path = Path(args.output) if args.output else config.REPORTS_DIR / f"report_{input_path.stem}.xlsx"
-    report.build_report(df, output_path)
+        input_path = max(candidates, key=lambda p: p.stat().st_mtime)
+    rows = run_scoring.load_rows(input_path)[: args.calls]
+    methods = [m.strip() for m in args.methods.split(",") if m.strip()]
+    gemini_model = args.model or settings.get("Gemini", "model", fallback="gemini-3.8-flash")
+    client = gemini_client.get_client() if any(m != "B1" for m in methods) else None
+    scorers = {}
+    for m in methods:
+        model = "audio" if m == "B1" else gemini_model
+        scorer = partial(run_scoring.score_one, method=m, k=k, client=client, model=model, run="demo", settings=settings)
+        scorers[m] = (scorer, results.result_path(m, model, "demo"))
+    gold_path = config.GOLD_DIR / "grades.csv"
+    gold = run_experiments.load_gold(gold_path, k) if gold_path.exists() else None
+    demo.run_demo(rows, k, scorers, gold)
 
 
 def cmd_score(args: argparse.Namespace) -> None:
@@ -1062,10 +1079,19 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument("--second-grader", dest="second_grader", help="Second human's grades CSV")
     eval_parser.set_defaults(func=cmd_evaluate)
 
-    report_parser = subparsers.add_parser("build-report", help="Build the final Excel report from evaluated calls")
-    report_parser.add_argument("--input", help="Path to an evaluated_*.csv (default: latest in data/samples)")
+    report_parser = subparsers.add_parser("build-report", help="Build an Excel report from one result file")
+    report_parser.add_argument("--results", required=True, help="Result .jsonl file")
+    report_parser.add_argument("--kb", help="Knowledge base folder (default: settings.ini)")
     report_parser.add_argument("--output", help="Output .xlsx path (default: data/reports/report_<name>.xlsx)")
     report_parser.set_defaults(func=cmd_build_report)
+
+    demo_parser = subparsers.add_parser("demo", help="Show the scoring stages for a few calls")
+    demo_parser.add_argument("--calls", type=int, default=3)
+    demo_parser.add_argument("--kb", help="Knowledge base folder (default: settings.ini)")
+    demo_parser.add_argument("--input", help="Path to a with_recordings_*.csv (default: latest in data/samples)")
+    demo_parser.add_argument("--methods", default="B1,B2,M1,M2,M3")
+    demo_parser.add_argument("--model", help="Gemini model (default: settings.ini)")
+    demo_parser.set_defaults(func=cmd_demo)
 
     return parser
 
