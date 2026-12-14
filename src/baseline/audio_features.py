@@ -3,7 +3,7 @@
 Produces the AudioFeatures consumed by src/baseline/rule_scorer.py from a
 normalized mono WAV file (see audio_prep.py), using plain signal processing
 only — no ASR, no diarization model, no transcript. That keeps B1 a genuine
-"No LLM" baseline to compare the LLM-based and hybrid methods (M1/M3)
+"No LLM" baseline to compare the LLM-based methods (M1/M2/M3)
 against.
 
 Pipeline:

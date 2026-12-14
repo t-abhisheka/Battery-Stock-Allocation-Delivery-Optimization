@@ -3,11 +3,11 @@ be scored, so a skipped call is recorded (what failed, and why) instead
 of silently vanishing from the data.
 
 Used wherever a call can fail to produce a score:
-- fetch-recordings / score-baseline: the recording was never found,
+- fetch-recordings / score --method B1: the recording was never found,
   or audio_prep couldn't decode it / it was too short.
-- transcribe: the Gemini call exhausted its retries (gemini_client.py
-  already retries 429/503 with backoff), or its response had no usable
-  score_breakdown at all per pipeline/validation.py.
+- score (Gemini methods): the call exhausted its retries (gemini_client.py
+  already retries 429/503 with backoff), or its response failed
+  validation in pipeline/validation.py.
 
 Nothing in this pipeline should just drop a row — every unscored call
 gets an UnscoredRecord, so the final report's unscored-rate and the

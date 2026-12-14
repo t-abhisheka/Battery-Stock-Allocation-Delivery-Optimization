@@ -56,12 +56,6 @@ DEFAULT_SETTINGS = {
         # Concurrent recording downloads per call-log page.
         "max_workers": "5",
     },
-    "Hybrid": {
-        # Weight given to the rule-based (audio-feature) score when blending
-        # it with the LLM's score, for the few criteria the rule baseline
-        # can estimate at all. The rest of the weight goes to the LLM.
-        "rule_weight": "0.3",
-    },
     "Knowledge": {
         # Folder with the private knowledge base (01_KPIs/Scoring.md, ...).
         "path": "kb_private",
