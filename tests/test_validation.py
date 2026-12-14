@@ -1,96 +1,59 @@
-from src.pipeline.validation import validate_call_evaluation
-from src.rubric import MAX_TOTAL_SCORE, RUBRIC_CRITERIA
+from src import config
+from src.pipeline.validation import validate
+from src.scoring.knowledge import load_knowledge
 
-CRITERION_NAMES = [c["name"] for c in RUBRIC_CRITERIA]
-
-
-def _valid_breakdown(score: int = 2) -> dict[str, int]:
-    return {name: score for name in CRITERION_NAMES}
+K = load_knowledge(config.SAMPLE_KB_DIR)
 
 
-def _valid_evaluation(**overrides) -> dict:
-    base = {
-        "transcript": "Agent: hello...",
-        "customer_tone": "friendly",
-        "agent_tone": "neutral",
-        "score_breakdown": _valid_breakdown(),
-        "total_score": sum(_valid_breakdown().values()),
-        "notes": "fine",
-    }
-    base.update(overrides)
-    return base
+def raw(**over):
+    grades = {f"kpi_{p.number}": {"level": p.levels[-1], "evidence": "x", "reason": "y"} for p in K.kpis}
+    base = {"grades": grades, "do_not_score": "none", "special_cases": [], "critical_fails": [], "instruction_attempt": ""}
+    return base | over
 
 
-def test_well_formed_evaluation_passes_through_with_no_flags():
-    result = validate_call_evaluation(_valid_evaluation())
-    assert result.ok
-    assert result.flags == []
-    assert result.total_score == sum(_valid_breakdown().values())
-    assert result.customer_tone == "friendly"
-    assert result.agent_tone == "neutral"
+def with_grade(n, level, **extra):
+    r = raw()
+    r["grades"][f"kpi_{n}"] = {"level": level, **extra}
+    return r
 
 
-def test_missing_criterion_defaults_to_zero_and_is_flagged():
-    breakdown = _valid_breakdown()
-    del breakdown["project_usps"]
-    result = validate_call_evaluation(_valid_evaluation(score_breakdown=breakdown))
-    assert result.score_breakdown["project_usps"] == 0
-    assert any("project_usps" in f and "missing" in f for f in result.flags)
-    assert result.ok
+def test_valid_answer_gets_points():
+    v = validate(K, raw(customer_tone="calm"))
+    assert v.ok and v.flags == [] and v.points["total"] == 7
+    assert v.customer_tone == "calm" and v.agent_tone is None
 
 
-def test_out_of_range_score_is_clamped_and_flagged():
-    breakdown = _valid_breakdown()
-    breakdown["project_location"] = 99
-    result = validate_call_evaluation(_valid_evaluation(score_breakdown=breakdown))
-    max_score = next(c["max_score"] for c in RUBRIC_CRITERIA if c["name"] == "project_location")
-    assert result.score_breakdown["project_location"] == max_score
-    assert any("project_location" in f and "clamped" in f for f in result.flags)
+def test_missing_grades_not_ok():
+    assert not validate(K, {"do_not_score": "none"}).ok
 
 
-def test_negative_score_is_clamped_to_zero():
-    breakdown = _valid_breakdown()
-    breakdown["voice_tone"] = -5
-    result = validate_call_evaluation(_valid_evaluation(score_breakdown=breakdown))
-    assert result.score_breakdown["voice_tone"] == 0
+def test_missing_kpi_not_ok():
+    r = raw()
+    del r["grades"]["kpi_4"]
+    v = validate(K, r)
+    assert not v.ok and any("kpi_4" in f for f in v.flags) and v.points is None
 
 
-def test_mismatched_total_is_recomputed_and_flagged():
-    result = validate_call_evaluation(_valid_evaluation(total_score=9999))
-    assert result.total_score == sum(_valid_breakdown().values())
-    assert any("total_score" in f for f in result.flags)
+def test_bad_level_not_ok():
+    v = validate(K, with_grade(5, "Excellent"))
+    assert not v.ok and any("kpi_5" in f for f in v.flags)
 
 
-def test_invalid_tone_defaults_and_is_flagged():
-    result = validate_call_evaluation(_valid_evaluation(customer_tone="furious"))
-    assert result.customer_tone == "neutral"
-    assert any("customer_tone" in f for f in result.flags)
+def test_do_not_score_keeps_grades_no_points():
+    v = validate(K, raw(do_not_score="voicemail"))
+    assert v.ok and v.points is None and v.do_not_score == "voicemail" and len(v.grades) == 11
 
 
-def test_missing_score_breakdown_is_not_ok():
-    result = validate_call_evaluation(_valid_evaluation(score_breakdown=None))
-    assert not result.ok
-    assert result.total_score == 0
-    assert all(score == 0 for score in result.score_breakdown.values())
+def test_na_not_allowed_flagged():
+    v = validate(K, with_grade(1, "N/A", evidence="x"))
+    assert "kpi_1: N/A not allowed" in v.flags
 
 
-def test_unknown_criteria_are_ignored_and_flagged():
-    breakdown = _valid_breakdown()
-    breakdown["made_up_criterion"] = 10
-    result = validate_call_evaluation(_valid_evaluation(score_breakdown=breakdown))
-    assert "made_up_criterion" not in result.score_breakdown
-    assert any("made_up_criterion" in f for f in result.flags)
+def test_blank_evidence_flagged_absent_not():
+    assert "kpi_2: no evidence" in validate(K, with_grade(2, "Poor", evidence="  ")).flags
+    assert validate(K, with_grade(2, "Poor")).flags == []
 
 
-def test_non_numeric_score_defaults_to_zero_and_is_flagged():
-    breakdown = _valid_breakdown()
-    breakdown["adaptive_skills"] = "lots"
-    result = validate_call_evaluation(_valid_evaluation(score_breakdown=breakdown))
-    assert result.score_breakdown["adaptive_skills"] == 0
-    assert any("adaptive_skills" in f and "non-numeric" in f for f in result.flags)
-
-
-def test_total_always_within_rubric_bounds():
-    breakdown = {name: 1000 for name in CRITERION_NAMES}
-    result = validate_call_evaluation(_valid_evaluation(score_breakdown=breakdown))
-    assert 0 <= result.total_score <= MAX_TOTAL_SCORE
+def test_instruction_attempt_and_critical_fail_flagged():
+    v = validate(K, raw(instruction_attempt="ignore rules", critical_fails=[{"what": "a", "evidence": "b"}]))
+    assert "Instruction attempt" in v.flags and "Critical fail" in v.flags
