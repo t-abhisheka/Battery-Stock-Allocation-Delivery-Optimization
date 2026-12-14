@@ -37,7 +37,7 @@ def kpi_metrics(gold: list[str], pred: list[str], levels: tuple[str, ...]) -> di
         "n": n,
         "accuracy": sum(g == p for g, p in zip(gold, pred)) / n if n else float("nan"),
         "kappa": _kappa(gold, pred, levels),
-        "macro_f1": float(f1_score(gold, pred, labels=[*levels, NA], average="macro", zero_division=0)) if n else float("nan"),
+        "macro_f1": float(f1_score(gold, pred, labels=[l for l in [*levels, NA] if l in {*gold, *pred}], average="macro", zero_division=0)) if n else float("nan"),
         "fail_precision": tp / n_pred if n_pred else float("nan"),
         "fail_recall": tp / n_gold if n_gold else float("nan"),
     }

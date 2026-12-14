@@ -16,7 +16,17 @@ LV2 = ("Poor", "Good")
 
 def test_perfect_agreement():
     m = kpi_metrics(["Poor", "Satisfied", "Excellent"] * 2, ["Poor", "Satisfied", "Excellent"] * 2, LV3)
-    assert m["n"] == 6 and m["accuracy"] == 1 and m["kappa"] == 1 and m["macro_f1"] == pytest.approx(0.75)  # absent N/A class scores 0 (zero_division=0)
+    assert m["n"] == 6 and m["accuracy"] == 1 and m["kappa"] == 1 and m["macro_f1"] == 1
+
+
+def test_macro_f1_two_levels_perfect():
+    assert kpi_metrics(["Poor", "Good"], ["Poor", "Good"], LV2)["macro_f1"] == 1
+
+
+def test_macro_f1_partial():
+    # Poor: P=1 R=.5 F1=2/3; Satisfied: P=.5 R=1 F1=2/3; absent labels ignored
+    m = kpi_metrics(["Poor", "Poor", "Satisfied"], ["Poor", "Satisfied", "Satisfied"], LV3)
+    assert m["macro_f1"] == pytest.approx(2 / 3)
 
 
 def test_one_class_gold_gives_nan_kappa():
