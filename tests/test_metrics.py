@@ -1,119 +1,92 @@
 import math
 
-import pandas as pd
 import pytest
 
 from src.evaluation.metrics import (
-    CRITERION_NAMES,
-    evaluate_method,
-    mae,
-    mae_per_criterion,
-    spearman_correlation,
-    tone_accuracy,
-    tone_confusion_matrix,
-    tone_macro_f1,
-    weighted_kappa,
+    bootstrap_ci,
+    confusion,
+    kpi_metrics,
+    majority_levels,
+    total_metrics,
 )
 
-
-def test_mae_basic():
-    assert mae([1, 2, 3], [1, 2, 3]) == 0.0
-    assert mae([5, 5], [0, 0]) == 5.0
+LV3 = ("Poor", "Satisfied", "Excellent")
+LV2 = ("Poor", "Good")
 
 
-def test_mae_length_mismatch_raises():
-    with pytest.raises(ValueError):
-        mae([1, 2], [1])
+def test_perfect_agreement():
+    m = kpi_metrics(["Poor", "Satisfied", "Excellent"] * 2, ["Poor", "Satisfied", "Excellent"] * 2, LV3)
+    assert m["n"] == 6 and m["accuracy"] == 1 and m["kappa"] == 1 and m["macro_f1"] == pytest.approx(0.75)  # absent N/A class scores 0 (zero_division=0)
 
 
-def test_mae_empty_is_nan():
-    assert math.isnan(mae([], []))
+def test_one_class_gold_gives_nan_kappa():
+    assert math.isnan(kpi_metrics(["Satisfied"] * 5, ["Satisfied"] * 4 + ["Poor"], LV3)["kappa"])
 
 
-def test_mae_per_criterion_averages_each_criterion_independently():
-    predicted = [{name: 2 for name in CRITERION_NAMES}, {name: 4 for name in CRITERION_NAMES}]
-    gold = [{name: 2 for name in CRITERION_NAMES}, {name: 2 for name in CRITERION_NAMES}]
-    result = mae_per_criterion(predicted, gold)
-    assert set(result) == set(CRITERION_NAMES)
-    assert all(v == pytest.approx(1.0) for v in result.values())
+def test_too_few_rows_gives_nan_kappa():
+    assert math.isnan(kpi_metrics(["Poor"], ["Poor"], LV3)["kappa"])
 
 
-def test_spearman_perfect_correlation():
-    rho, p_value = spearman_correlation([1, 2, 3, 4], [10, 20, 30, 40])
-    assert rho == pytest.approx(1.0)
-    assert p_value < 0.05
+def test_na_excluded_from_kappa_but_counts_in_accuracy():
+    m = kpi_metrics(["N/A", "Poor", "Satisfied"], ["Poor", "Poor", "Satisfied"], LV3)
+    assert m["accuracy"] == pytest.approx(2 / 3) and m["kappa"] == 1
 
 
-def test_spearman_inverse_correlation():
-    rho, _ = spearman_correlation([1, 2, 3, 4], [40, 30, 20, 10])
-    assert rho == pytest.approx(-1.0)
+def test_fail_recall():
+    m = kpi_metrics(["Poor", "Poor", "Satisfied"], ["Poor", "Satisfied", "Satisfied"], LV3)
+    assert m["fail_recall"] == 0.5 and m["fail_precision"] == 1
 
 
-def test_spearman_no_variance_is_nan():
-    rho, p_value = spearman_correlation([5, 5, 5], [1, 2, 3])
-    assert math.isnan(rho)
-    assert math.isnan(p_value)
+def test_fail_undefined_is_nan():
+    m = kpi_metrics(["Satisfied", "Satisfied"], ["Satisfied", "Satisfied"], LV3)
+    assert math.isnan(m["fail_recall"]) and math.isnan(m["fail_precision"])
 
 
-def test_weighted_kappa_perfect_agreement_is_one():
-    assert weighted_kappa([0, 1, 2, 3], [0, 1, 2, 3]) == pytest.approx(1.0)
+def test_linear_kappa_two_level_is_cohen():
+    # gold P,P,G,G ; pred P,G,G,G -> po=.75, pe=.5*.25+.5*.75=.5, kappa=.5
+    m = kpi_metrics(["Poor", "Poor", "Good", "Good"], ["Poor", "Good", "Good", "Good"], LV2)
+    assert m["kappa"] == pytest.approx(0.5)
 
 
-def test_weighted_kappa_disagreement_is_less_than_one():
-    kappa = weighted_kappa([0, 0, 0, 0], [3, 3, 3, 3])
-    assert kappa < 1.0
+def test_linear_kappa_three_level_adjacent_vs_far():
+    # one adjacent miss is penalised less than one far miss
+    gold = ["Poor", "Satisfied", "Excellent", "Poor"]
+    near = kpi_metrics(gold, ["Poor", "Satisfied", "Satisfied", "Poor"], LV3)["kappa"]
+    far = kpi_metrics(gold, ["Poor", "Satisfied", "Poor", "Poor"], LV3)["kappa"]
+    assert near > far
 
 
-def test_weighted_kappa_empty_is_nan():
-    assert math.isnan(weighted_kappa([], []))
+def test_confusion_layout():
+    df = confusion(["Poor", "Poor", "N/A"], ["Poor", "Satisfied", "N/A"], LV3)
+    assert list(df.index) == ["gold:Poor", "gold:Satisfied", "gold:Excellent", "gold:N/A"]
+    assert list(df.columns) == ["pred:Poor", "pred:Satisfied", "pred:Excellent", "pred:N/A"]
+    assert df.loc["gold:Poor", "pred:Poor"] == 1
+    assert df.loc["gold:Poor", "pred:Satisfied"] == 1
+    assert df.loc["gold:N/A", "pred:N/A"] == 1
 
 
-def test_tone_accuracy_and_macro_f1():
-    predicted = ["friendly", "neutral", "aggressive", "friendly"]
-    gold = ["friendly", "neutral", "aggressive", "neutral"]
-    assert tone_accuracy(predicted, gold) == pytest.approx(0.75)
-    f1 = tone_macro_f1(predicted, gold)
-    assert 0.0 < f1 < 1.0
+def test_total_metrics():
+    assert total_metrics([7, 5], [6, 5]) == {"exact": 0.5, "mae": 0.5}
 
 
-def test_tone_confusion_matrix_shape_and_labels():
-    predicted = ["friendly", "neutral"]
-    gold = ["friendly", "friendly"]
-    matrix = tone_confusion_matrix(predicted, gold)
-    assert matrix.shape == (3, 3)
-    assert list(matrix.index) == ["gold:friendly", "gold:neutral", "gold:aggressive"]
-    assert matrix.loc["gold:friendly", "pred:friendly"] == 1
-    assert matrix.loc["gold:friendly", "pred:neutral"] == 1
+def test_bootstrap_is_reproducible_and_brackets_value():
+    ids = [str(i) for i in range(20)]
+    vals = {i: float(int(i) % 2) for i in ids}
+
+    def stat(sample):
+        return sum(vals[i] for i in sample) / len(sample)
+
+    a = bootstrap_ci(ids, stat)
+    assert a == bootstrap_ci(ids, stat)
+    assert a[0] <= stat(ids) <= a[1]
 
 
-def test_evaluate_method_end_to_end():
-    def _row(total, tone):
-        row = {name: 2 for name in CRITERION_NAMES}
-        row["TotalScore"] = total
-        row["CustomerTone"] = tone
-        row["AgentTone"] = tone
-        return row
-
-    gold = pd.DataFrame([_row(20, "friendly"), _row(25, "neutral"), _row(10, "aggressive")])
-    predicted = pd.DataFrame([_row(22, "friendly"), _row(24, "neutral"), _row(12, "neutral")])
-
-    result = evaluate_method(gold, predicted, "M3")
-    assert result.method_name == "M3"
-    assert result.n_calls == 3
-    assert result.total_mae == pytest.approx((2 + 1 + 2) / 3)
-    assert set(result.per_criterion_mae) == set(CRITERION_NAMES)
-    assert result.agent_tone_accuracy == pytest.approx(2 / 3)
+def test_bootstrap_all_nan():
+    lo, hi = bootstrap_ci(["a", "b"], lambda s: float("nan"))
+    assert math.isnan(lo) and math.isnan(hi)
 
 
-def test_evaluate_method_mismatched_length_raises():
-    def _row(total, tone):
-        row = {name: 2 for name in CRITERION_NAMES}
-        row["TotalScore"] = total
-        row["CustomerTone"] = tone
-        row["AgentTone"] = tone
-        return row
-
-    gold = pd.DataFrame([_row(20, "friendly")])
-    predicted = pd.DataFrame([_row(20, "friendly"), _row(20, "friendly")])
-    with pytest.raises(ValueError):
-        evaluate_method(gold, predicted, "M3")
+def test_majority_levels():
+    grades = [{1: "Poor", 2: "Good"}, {1: "Poor", 2: "Bad"}, {1: "Excellent"}]
+    # KPI 2 ties Bad/Good -> label that sorts first
+    assert majority_levels(grades) == {1: "Poor", 2: "Bad"}
