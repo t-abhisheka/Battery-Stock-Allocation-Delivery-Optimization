@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 from sklearn.metrics import f1_score
 
@@ -40,13 +41,19 @@ def load_gold(path: Path, k: Knowledge) -> pd.DataFrame:
     missing = [c for c in gold_columns(k) if c not in df.columns]
     if missing:
         raise GoldError(f"{Path(path).name} is missing column(s): {', '.join(missing)}")
-    df["Id"] = df["Id"].str.strip()
+    df = df.apply(lambda c: c.str.strip())  # every cell, so later comparisons are exact
     if df["Id"].duplicated().any():
         raise GoldError(f"Id {df['Id'][df['Id'].duplicated()].iloc[0]} appears twice.")
-    df["do_not_score"] = df["do_not_score"].str.strip().replace({"": "none"})
+    df["do_not_score"] = df["do_not_score"].where(~df["do_not_score"].str.lower().isin(["", "none"]), "none")
+    flags = [s.flag for s in k.specials]
     for _, row in df.iterrows():
+        if row["do_not_score"] != "none" and row["do_not_score"] not in k.do_not_score:
+            raise GoldError(f"Id {row['Id']}: do_not_score is '{row['do_not_score']}'. Allowed: none, {', '.join(k.do_not_score)}.")
+        for f in (x.strip() for x in row["special_cases"].split(";") if x.strip()):
+            if f not in flags:
+                raise GoldError(f"Id {row['Id']}: special_cases has '{f}'. Allowed: {', '.join(flags)}.")
         for p in k.kpis:
-            cell, allowed = row[f"kpi_{p.number}"].strip(), (*p.levels, NA)
+            cell, allowed = row[f"kpi_{p.number}"], (*p.levels, NA)
             if cell == "" and row["do_not_score"] != "none":
                 continue
             if cell not in allowed:
@@ -76,15 +83,31 @@ def _mean_acc(hit: dict, kpis: list[int], sample: list[str]) -> float:
     return _mean([_mean([float(hit[n][i]) for i in sample if i in hit[n]]) for n in kpis])
 
 
+def _fast_kappa(gold, pred, levels) -> float:
+    """Same value as metrics.kpi_metrics()["kappa"] (linear weights), without sklearn: it runs 1000 times per KPI."""
+    idx = {lv: i for i, lv in enumerate(levels)}
+    pairs = [(idx[g], idx[p]) for g, p in zip(gold, pred) if g in idx and p in idx]
+    if len(pairs) < 2:
+        return NAN
+    g, p = np.array(pairs).T
+    if len(set(g)) < 2 or len(set(p)) < 2:
+        return NAN
+    obs = np.zeros((len(levels), len(levels)))
+    np.add.at(obs, (g, p), 1)
+    exp = np.outer(obs.sum(1), obs.sum(0)) / len(g)
+    w = np.abs(np.subtract.outer(range(len(levels)), range(len(levels))))
+    return float(1 - (w * obs).sum() / (w * exp).sum())
+
+
 def _empty(columns: list[str]) -> pd.DataFrame:
     return pd.DataFrame(columns=columns)
 
 
 def _tone(ok: dict, G: dict, field: str) -> tuple[float, float]:
-    ids = [i for i in ok if i in G and G[i][field]]
+    ids = [i for i in ok if i in G and G[i][field] and ok[i].get(field)]
     if not ids:
         return NAN, NAN
-    g, p = [G[i][field] for i in ids], [str(ok[i].get(field) or "") for i in ids]
+    g, p = [G[i][field] for i in ids], [str(ok[i][field]) for i in ids]
     return _mean([a == b for a, b in zip(g, p)]), float(f1_score(g, p, average="macro", zero_division=0))
 
 
@@ -106,8 +129,10 @@ def evaluate_all(gold: pd.DataFrame, methods: dict[str, dict[str, dict]], k: Kno
     for name, recs in methods.items():
         ok = {i: r for i, r in recs.items() if r.get("ok")}
         ids = [i for i in scored if i in ok and ok[i]["do_not_score"] == "none"]
-        kpis = sorted({int(n) for r in ok.values() for n in r["grades"]})  # B1: audio KPIs only
-        preds = {n: {i: ok[i]["grades"][str(n)] for i in ids if str(n) in ok[i]["grades"]} for n in kpis}
+        # B1 grades audio KPIs only; KPIs with no common calls are skipped
+        preds = {n: {i: ok[i]["grades"][str(n)] for i in ids if str(n) in ok[i]["grades"]} for n in levels}
+        preds = {n: p for n, p in preds.items() if p}
+        kpis = sorted(preds)
         hit = {n: {i: gg[i][n] == p for i, p in preds[n].items()} for n in kpis}
         prep[name] = (ids, hit, kpis)
         rows = [kpi_row(name, n, list(preds[n]), preds[n]) for n in kpis]
@@ -121,12 +146,21 @@ def evaluate_all(gold: pd.DataFrame, methods: dict[str, dict[str, dict]], k: Kno
                if tids else {"exact": NAN, "mae": NAN})
         both = [i for i in ok if i in G]
         lo, hi = _ci(ids, lambda s: _mean_acc(hit, kpis, s))
+        tp = {i: (score(k, gg[i], specials[i])["total"], ok[i]["points"]["total"]) for i in tids}
+        tstat = lambda m: lambda s: total_metrics([tp[i][0] for i in s], [tp[i][1] for i in s])[m]
+        ex_lo, ex_hi = _ci(tids, tstat("exact"))
+        mae_lo, mae_hi = _ci(tids, tstat("mae"))
+        dd = {i: (G[i]["do_not_score"] != "none") == (ok[i]["do_not_score"] != "none") for i in both}
+        dns_lo, dns_hi = _ci(both, lambda s: _mean([float(dd[i]) for i in s]))
+        kap = lambda s: _mean([_fast_kappa([gg[i][n] for i in s if i in preds[n]], [preds[n][i] for i in s if i in preds[n]], levels[n]) for n in kpis])
+        kap_lo, kap_hi = _ci(ids, kap)
         summary.append({
             "method": name, "N": len(ids), "failure_rate": sum(not r.get("ok") for r in recs.values()) / len(recs) if recs else NAN,
             "mean_accuracy": _mean_acc(hit, kpis, ids), "mean_accuracy_lo": lo, "mean_accuracy_hi": hi,
-            "mean_kappa": _mean([r["kappa"] for r in rows]),
-            "total_exact": tot["exact"], "total_mae": tot["mae"],
-            "dns_agreement": _mean([(G[i]["do_not_score"] != "none") == (ok[i]["do_not_score"] != "none") for i in both]),
+            "mean_kappa": _mean([r["kappa"] for r in rows]), "mean_kappa_lo": kap_lo, "mean_kappa_hi": kap_hi,
+            "total_exact": tot["exact"], "total_exact_lo": ex_lo, "total_exact_hi": ex_hi,
+            "total_mae": tot["mae"], "total_mae_lo": mae_lo, "total_mae_hi": mae_hi,
+            "dns_agreement": _mean(dd.values()), "dns_agreement_lo": dns_lo, "dns_agreement_hi": dns_hi,
             **{f"{t}_{m}": v for t in TONES for m, v in zip(("accuracy", "macro_f1"), _tone(ok, G, t))},
         })
 

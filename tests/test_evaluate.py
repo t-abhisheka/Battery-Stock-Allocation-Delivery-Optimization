@@ -72,6 +72,8 @@ def test_leakage_found():
     k = dataclasses.replace(K, reference=(("a.md", "call 99713577 was fine"),))
     assert check_leakage(["99713577", "1234"], k) == ["99713577"]
     assert check_leakage(["1234"], K) == []
+    k2 = dataclasses.replace(K, reference=(("a.md", "call 1234 was fine"),))
+    assert check_leakage(["123"], k2) == [] and check_leakage(["1234"], k2) == ["1234"]
 
 
 def test_b1_only_audio_kpis_in_per_kpi(tmp_path):
@@ -113,3 +115,52 @@ def test_tone_and_dns_agreement(tmp_path):
     recs = {"1": rec("1"), "2": rec("2"), "3": rec("3", dns="Not analysable")}
     s = run(tmp_path, rows, {"M1_x_run1": recs})["summary"].loc[0]
     assert s["customer_tone_accuracy"] == 0.5 and s["dns_agreement"] == 1.0
+
+
+def test_gold_cells_are_stripped(tmp_path):
+    path = write_gold(tmp_path, [{"Id": " 1 ", "grades": {n: g + " " for n, g in BEST.items()}}])
+    s = evaluate_all(load_gold(path, K), {"M1_x_run1": {"1": rec("1")}}, K)["summary"].loc[0]
+    assert s["mean_accuracy"] == 1.0 and s["total_exact"] == 1.0
+
+
+def test_gold_dns_and_special_flags_validated(tmp_path):
+    with pytest.raises(GoldError, match=r"Id 1.*do_not_score.*'Bogus'"):
+        load_gold(write_gold(tmp_path, [{"Id": "1", "dns": "Bogus"}]), K)
+    assert load_gold(write_gold(tmp_path, [{"Id": "1", "dns": "NONE"}]), K).loc[0, "do_not_score"] == "none"
+    p = write_gold(tmp_path, [{"Id": "1"}])
+
+    df = load_gold(p, K)
+    df.loc[0, "special_cases"] = "Call transferred"
+    df.to_csv(p, index=False)
+    assert load_gold(p, K).loc[0, "special_cases"] == "Call transferred"
+    df.loc[0, "special_cases"] = "Call transferred;Nope"
+    df.to_csv(p, index=False)
+    with pytest.raises(GoldError, match=r"Id 1.*special_cases.*'Nope'"):
+        load_gold(p, K)
+
+
+def test_result_file_without_common_calls_does_not_raise(tmp_path):
+    t = run(tmp_path, [{"Id": "1"}], {"M1_x_run1": {"9": rec("9")}, "B1_a_run1": {"9": rec("9", {n: BEST[n] for n in AUDIO})}})
+    assert list(t["summary"].N) == [0, 0]
+    assert not [n for n in t if n.startswith("confusion_")]
+
+
+def test_missing_predicted_tone_is_nan(tmp_path):
+    s = run(tmp_path, [{"Id": "1", "ct": "calm"}], {"B1_a_run1": {"1": rec("1", {n: BEST[n] for n in AUDIO}, ct=None)}})["summary"].loc[0]
+    assert s["customer_tone_accuracy"] != s["customer_tone_accuracy"]
+
+
+def test_summary_has_intervals(tmp_path):
+    rows = [{"Id": str(i), "grades": BEST | {1: "Poor" if i % 2 else "Excellent"}} for i in range(1, 7)]
+    recs = {str(i): rec(str(i), BEST | {1: "Poor" if i <= 3 else "Excellent"}) for i in range(1, 7)}
+    s = run(tmp_path, rows, {"M1_x_run1": recs})["summary"].loc[0]
+    for c in ("mean_kappa", "total_exact", "total_mae", "dns_agreement"):
+        assert s[c + "_lo"] == s[c + "_lo"] and s[c + "_hi"] == s[c + "_hi"], c
+
+
+def test_fast_kappa_matches_metrics():
+    from src.evaluation.metrics import kpi_metrics
+    from src.evaluation.run_experiments import _fast_kappa
+    g, p = ["Poor", "Satisfied", "Excellent", "Poor", "Excellent"], ["Poor", "Excellent", "Excellent", "Satisfied", "Satisfied"]
+    lv = ("Poor", "Satisfied", "Excellent")
+    assert _fast_kappa(g, p, lv) == pytest.approx(kpi_metrics(g, p, lv)["kappa"])
