@@ -15,8 +15,14 @@ def result_path(method: str, model: str, run: str) -> Path:
 
 def append(path: Path, record: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    # a crash can leave a cut last line: start a new line so this record is not glued onto it
+    lead = ""
+    if path.exists() and path.stat().st_size:
+        with open(path, "rb") as f:
+            f.seek(-1, 2)
+            lead = "" if f.read(1) == b"\n" else "\n"
     with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        f.write(lead + json.dumps(record, ensure_ascii=False) + "\n")
 
 
 def load(path: Path) -> dict[str, dict]:

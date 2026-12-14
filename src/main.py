@@ -890,6 +890,37 @@ def cmd_build_report(args: argparse.Namespace) -> None:
     report.build_report(df, output_path)
 
 
+def cmd_score(args: argparse.Namespace) -> None:
+    """Score sampled calls with one method into a resumable JSONL file."""
+    from functools import partial
+
+    from src import gemini_client, results
+    from src.pipeline import run_scoring
+    from src.scoring.knowledge import load_knowledge
+
+    config.ensure_directories()
+    settings = config.load_settings()
+    k = load_knowledge(config.knowledge_dir(args.kb))
+    input_path = Path(args.input) if args.input else None
+    if input_path is None:
+        candidates = sorted(config.SAMPLES_DIR.glob("with_recordings_*.csv"))
+        if not candidates:
+            logger.error("No with_recordings_*.csv found in data/samples.")
+            sys.exit(1)
+        input_path = max(candidates, key=lambda p: p.stat().st_mtime)
+    rows = run_scoring.load_rows(input_path)
+    if args.limit:
+        rows = rows[: args.limit]
+    model = "audio" if args.method == "B1" else args.model or settings.get("Gemini", "model", fallback="gemini-3.8-flash")
+    out_path = results.result_path(args.method, model, args.run)
+    client = None if args.method == "B1" else gemini_client.get_client()
+    scorer = partial(run_scoring.score_one, method=args.method, k=k, client=client, model=model, run=args.run, settings=settings)
+    base = {"method": args.method, "model": model, "run": str(args.run), "kb_fingerprint": k.fingerprint}
+    counts = run_scoring.score_calls(rows, args.method, out_path, scorer, base=base)
+    print(f"scored={counts['scored']} skipped={counts['skipped']} failed={counts['failed']}")
+    print(f"output: {out_path}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="callgrade")
     subparsers = parser.add_subparsers(dest="command", required=False)
@@ -983,6 +1014,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Weight given to the rule-based score when blending (default: Hybrid.rule_weight in settings.ini)",
     )
     hybrid_parser.set_defaults(func=cmd_score_hybrid)
+
+    score_parser = subparsers.add_parser("score", help="Score sampled calls with one method (resumable)")
+    score_parser.add_argument("--method", required=True, choices=["B1", "B2", "M1", "M2", "M3"])
+    score_parser.add_argument("--model", help="Gemini model (default: settings.ini)")
+    score_parser.add_argument("--run", default="1")
+    score_parser.add_argument("--input", help="Path to a with_recordings_*.csv (default: latest in data/samples)")
+    score_parser.add_argument("--kb", help="Knowledge base folder (default: settings.ini)")
+    score_parser.add_argument("--limit", type=int, help="Score only the first N calls")
+    score_parser.set_defaults(func=cmd_score)
 
     report_parser = subparsers.add_parser("build-report", help="Build the final Excel report from evaluated calls")
     report_parser.add_argument("--input", help="Path to an evaluated_*.csv (default: latest in data/samples)")
