@@ -1,14 +1,5 @@
-"""Stage 5: transcription, speaker tone, and rubric-based scoring via
-Gemini — plus the B2 (naive) and M2 (transcribe-then-score) variants used
-by evaluation/run_experiments.py's method comparison.
-
-evaluate_call() (M1) is what the real pipeline uses: one structured
-generate_content call that returns a transcript (Agent/Customer turns),
-each side's tone, and a rubric score. evaluate_call_naive() (B2) and
-evaluate_call_transcribe_then_score() (M2) exist only to produce
-comparison data for run_experiments.py — the real `transcribe` pipeline
-command still only calls evaluate_call().
-"""
+"""Gemini calls for the four methods: B2, M1, M2 (two requests) and M3. Each returns
+the parsed answer as a plain dict of levels; validation and points happen elsewhere."""
 import logging
 import time
 from pathlib import Path
@@ -17,16 +8,7 @@ from google import genai
 from google.genai import errors, types
 
 from src import config, usage_tracker
-from src.prompts import (
-    CallEvaluation,
-    NaiveCallEvaluation,
-    ScoreFromTranscript,
-    TranscriptionResult,
-    build_naive_prompt,
-    build_rubric_prompt,
-    build_score_from_transcript_prompt,
-    build_transcribe_prompt,
-)
+from src.prompts import TranscriptOnly, build_schema, instruction, reference_parts
 
 logger = logging.getLogger("callgrade")
 
@@ -56,10 +38,9 @@ def _delete_file_quietly(client: genai.Client, uploaded: types.File) -> None:
         pass
 
 
-def _generate_structured(client: genai.Client, model: str, contents: list, response_schema, max_retries: int, label: str):
-    """Shared retry-with-backoff logic for every structured Gemini call
-    (M1/B2/M2's two steps): 503/5xx and 429 are transient and worth
-    retrying, anything else surfaces immediately."""
+def _generate_structured(client, model, contents, system_instruction, response_schema, max_retries, label):
+    """Retry-with-backoff for every structured call: 5xx and 429 are transient,
+    anything else surfaces immediately."""
     last_error = None
     for attempt in range(1, max_retries + 1):
         try:
@@ -67,12 +48,15 @@ def _generate_structured(client: genai.Client, model: str, contents: list, respo
                 model=model,
                 contents=contents,
                 config=types.GenerateContentConfig(
+                    system_instruction=system_instruction,
                     response_mime_type="application/json",
                     response_schema=response_schema,
                 ),
             )
             usage_tracker.record_call(model=model, usage=response.usage_metadata, success=True)
-            return response.parsed
+            if response.parsed is None:
+                raise RuntimeError(f"{label}: Gemini returned no usable answer.")
+            return response.parsed.model_dump()
         except errors.ServerError as e:
             usage_tracker.record_call(model=model, success=False, error=str(e))
             last_error = e
@@ -92,63 +76,28 @@ def _generate_structured(client: genai.Client, model: str, contents: list, respo
     raise last_error
 
 
-def evaluate_call(
-    client: genai.Client,
-    audio_path: Path,
-    model: str = "gemini-3.8-flash",
-    max_retries: int = 4,
-    file_processing_timeout_sec: int = 120,
-) -> CallEvaluation:
-    """M1: rubric prompt, one Gemini call, full structured breakdown."""
-    uploaded = _upload_and_wait(client, audio_path, file_processing_timeout_sec)
+def evaluate(client, audio_path: Path, k, method: str, *, model: str, max_retries: int,
+             timeout_sec: int, features_text: str | None = None) -> dict:
+    """Grade one call with B2, M1, M2 or M3 and return the answer as a dict."""
+    uploaded = _upload_and_wait(client, audio_path, timeout_sec)
+    name = audio_path.name
     try:
+        if method == "M2":
+            heard = _generate_structured(
+                client, model, [uploaded], instruction(k, "M2-transcribe"), TranscriptOnly,
+                max_retries, f"{name} (transcribe)",
+            )
+            graded = _generate_structured(
+                client, model, [*reference_parts(k), f"Transcript:\n{heard['transcript']}"],
+                instruction(k, "M2-grade"), build_schema(k, with_transcript=False), max_retries, f"{name} (grade)",
+            )
+            return {**graded, **heard}
+        if method == "B2":
+            schema, contents = build_schema(k, with_transcript=False, with_evidence=False), [uploaded]
+        else:
+            schema, contents = build_schema(k), [*reference_parts(k), uploaded]
         return _generate_structured(
-            client, model, [uploaded, build_rubric_prompt()], CallEvaluation, max_retries, label=audio_path.name
+            client, model, contents, instruction(k, method, features_text), schema, max_retries, name
         )
     finally:
         _delete_file_quietly(client, uploaded)
-
-
-def evaluate_call_naive(
-    client: genai.Client,
-    audio_path: Path,
-    model: str = "gemini-3.8-flash",
-    max_retries: int = 4,
-    file_processing_timeout_sec: int = 120,
-) -> NaiveCallEvaluation:
-    """B2: naive prompt, one Gemini call, no rubric breakdown — a
-    deliberately weak LLM baseline for the method comparison."""
-    uploaded = _upload_and_wait(client, audio_path, file_processing_timeout_sec)
-    try:
-        return _generate_structured(
-            client, model, [uploaded, build_naive_prompt()], NaiveCallEvaluation, max_retries, label=audio_path.name
-        )
-    finally:
-        _delete_file_quietly(client, uploaded)
-
-
-def evaluate_call_transcribe_then_score(
-    client: genai.Client,
-    audio_path: Path,
-    model: str = "gemini-3.8-flash",
-    max_retries: int = 4,
-    file_processing_timeout_sec: int = 120,
-) -> tuple[TranscriptionResult, ScoreFromTranscript]:
-    """M2: two Gemini calls — transcribe the audio, then score the
-    transcript text alone (no audio, no prosody) — an ablation measuring
-    what scoring from text alone costs against M1's single audio call.
-    The uploaded file is only needed for the first (transcription) call."""
-    uploaded = _upload_and_wait(client, audio_path, file_processing_timeout_sec)
-    try:
-        transcription = _generate_structured(
-            client, model, [uploaded, build_transcribe_prompt()], TranscriptionResult, max_retries,
-            label=f"{audio_path.name} (transcribe)",
-        )
-    finally:
-        _delete_file_quietly(client, uploaded)
-
-    score = _generate_structured(
-        client, model, [build_score_from_transcript_prompt(transcription.transcript)], ScoreFromTranscript,
-        max_retries, label=f"{audio_path.name} (score)",
-    )
-    return transcription, score

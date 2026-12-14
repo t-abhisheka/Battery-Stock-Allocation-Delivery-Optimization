@@ -3,20 +3,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 from google.genai import errors, types
 
-from src import gemini_client
-from src.prompts import (
-    CallEvaluation,
-    NaiveCallEvaluation,
-    ScoreFromTranscript,
-    TranscriptionResult,
-    build_naive_prompt,
-    build_rubric_prompt,
-    build_score_from_transcript_prompt,
-    build_transcribe_prompt,
-)
-from src.rubric import RUBRIC_CRITERIA
+from src import config, gemini_client
+from src.prompts import build_schema
+from src.scoring.knowledge import load_knowledge
 
-CRITERION_NAMES = [c["name"] for c in RUBRIC_CRITERIA]
+k = load_knowledge(config.SAMPLE_KB_DIR)
+KW = dict(model="m", max_retries=3, timeout_sec=1)
 
 
 def _fake_uploaded_file(name: str = "files/fake"):
@@ -26,10 +18,19 @@ def _fake_uploaded_file(name: str = "files/fake"):
     return uploaded
 
 
+def _answer(schema, **over):
+    """A parsed answer instance of `schema` with every required field filled in."""
+    levels = {f"kpi_{x.number}": {"level": x.levels[0], "evidence": "e", "reason": "r"} for x in k.kpis}
+    data = dict(transcript="Agent: hi", customer_tone="neutral", agent_tone="friendly",
+                fields={"f0": "x"}, do_not_score="none", grades=levels, special_cases=[],
+                critical_fails=[], coaching_notes=[], instruction_attempt="")
+    data.update(over)
+    return schema.model_validate({n: v for n, v in data.items() if n in schema.model_fields})
+
+
 def _client_returning(*parsed_responses):
     client = MagicMock()
     client.files.upload.return_value = _fake_uploaded_file()
-
     responses = iter(parsed_responses)
 
     def _generate(*args, **kwargs):
@@ -44,99 +45,89 @@ def _client_returning(*parsed_responses):
 
 @pytest.fixture(autouse=True)
 def _no_real_usage_logging():
-    with patch("src.gemini_client.usage_tracker.record_call"):
+    with patch("src.gemini_client.usage_tracker.record_call"), patch("src.gemini_client.time.sleep"):
         yield
 
 
-def test_evaluate_call_uses_rubric_prompt_and_schema_then_deletes_file(tmp_path):
-    breakdown = {name: 2 for name in CRITERION_NAMES}
-    evaluation = CallEvaluation(
-        transcript="t", customer_tone="friendly", agent_tone="neutral",
-        score_breakdown=breakdown, total_score=22, notes="n",
-    )
-    client = _client_returning(evaluation)
-    audio_path = tmp_path / "call.wav"
-    audio_path.write_bytes(b"x")
+@pytest.fixture
+def wav(tmp_path):
+    p = tmp_path / "call.wav"
+    p.write_bytes(b"x")
+    return p
 
-    result = gemini_client.evaluate_call(client, audio_path)
 
-    assert result is evaluation
-    call_kwargs = client.models.generate_content.call_args.kwargs
-    assert call_kwargs["contents"][1] == build_rubric_prompt()
-    assert call_kwargs["config"].response_schema is CallEvaluation
+def test_m1_returns_dict_with_system_instruction_and_reference(wav):
+    client = _client_returning(_answer(build_schema(k)))
+    out = gemini_client.evaluate(client, wav, k, "M1", **KW)
+    assert out["transcript"] and out["grades"]["kpi_1"]["level"] == "Poor"
+    kwargs = client.models.generate_content.call_args.kwargs
+    assert "Quartzfern" in kwargs["config"].system_instruction
+    assert kwargs["contents"][-1] is client.files.upload.return_value
     client.files.delete.assert_called_once_with(name="files/fake")
 
 
-def test_evaluate_call_naive_uses_naive_prompt_and_schema(tmp_path):
-    evaluation = NaiveCallEvaluation(total_score=15, notes="n")
-    client = _client_returning(evaluation)
-    audio_path = tmp_path / "call.wav"
-    audio_path.write_bytes(b"x")
+def test_b2_uses_schema_without_transcript_or_evidence(wav):
+    client = _client_returning(_answer(build_schema(k, with_transcript=False, with_evidence=False)))
+    out = gemini_client.evaluate(client, wav, k, "B2", **KW)
+    assert "transcript" not in out and out["grades"]["kpi_1"] == {"level": "Poor"}
+    assert "Quartzfern" not in client.models.generate_content.call_args.kwargs["config"].system_instruction
 
-    result = gemini_client.evaluate_call_naive(client, audio_path)
 
-    assert result is evaluation
-    call_kwargs = client.models.generate_content.call_args.kwargs
-    assert call_kwargs["contents"][1] == build_naive_prompt()
-    assert call_kwargs["config"].response_schema is NaiveCallEvaluation
+def test_m3_passes_features(wav):
+    client = _client_returning(_answer(build_schema(k)))
+    gemini_client.evaluate(client, wav, k, "M3", features_text="silence_ratio=0.12", **KW)
+    assert "silence_ratio=0.12" in client.models.generate_content.call_args.kwargs["config"].system_instruction
+
+
+def test_m2_makes_two_requests_and_merges(wav):
+    from src.prompts import TranscriptOnly
+    t = _answer(TranscriptOnly, transcript="Agent: hello", customer_tone="aggressive")
+    g = _answer(build_schema(k, with_transcript=False))
+    client = _client_returning(t, g)
+    out = gemini_client.evaluate(client, wav, k, "M2", **KW)
+    first, second = client.models.generate_content.call_args_list
+    assert out["transcript"] == "Agent: hello" and out["customer_tone"] == "aggressive"
+    assert out["grades"]["kpi_1"]["level"]
+    assert client.files.upload.return_value in first.kwargs["contents"]
+    assert "Agent: hello" in second.kwargs["contents"][-1]
+    assert client.files.upload.return_value not in second.kwargs["contents"]
     client.files.delete.assert_called_once_with(name="files/fake")
 
 
-def test_evaluate_call_transcribe_then_score_makes_two_calls_and_deletes_file_after_first(tmp_path):
-    transcription = TranscriptionResult(transcript="Agent: hi", customer_tone="friendly", agent_tone="neutral")
-    breakdown = {name: 1 for name in CRITERION_NAMES}
-    score = ScoreFromTranscript(score_breakdown=breakdown, total_score=11, notes="n")
-    client = _client_returning(transcription, score)
-    audio_path = tmp_path / "call.wav"
-    audio_path.write_bytes(b"x")
-
-    result_transcription, result_score = gemini_client.evaluate_call_transcribe_then_score(client, audio_path)
-
-    assert result_transcription is transcription
-    assert result_score is score
-    assert client.models.generate_content.call_count == 2
-
-    first_call_kwargs = client.models.generate_content.call_args_list[0].kwargs
-    assert first_call_kwargs["contents"][1] == build_transcribe_prompt()
-    assert first_call_kwargs["config"].response_schema is TranscriptionResult
-
-    second_call_kwargs = client.models.generate_content.call_args_list[1].kwargs
-    assert second_call_kwargs["contents"] == [build_score_from_transcript_prompt(transcription.transcript)]
-    assert second_call_kwargs["config"].response_schema is ScoreFromTranscript
-
-    client.files.delete.assert_called_once_with(name="files/fake")
+def test_unparsed_response_raises_naming_file(wav):
+    client = _client_returning(None)
+    with pytest.raises(RuntimeError, match="call.wav"):
+        gemini_client.evaluate(client, wav, k, "M1", **KW)
 
 
-def test_generate_structured_retries_on_server_error_then_succeeds():
-    client = MagicMock()
-    busy = errors.ServerError(503, {"error": {"message": "busy"}}, None)
-    good_response = MagicMock(parsed="ok", usage_metadata=None)
-    client.models.generate_content.side_effect = [busy, good_response]
-
-    with patch("src.gemini_client.time.sleep"):
-        result = gemini_client._generate_structured(client, "model", ["x"], object, max_retries=3, label="t")
-
-    assert result == "ok"
+def test_retries_on_503_then_succeeds(wav):
+    client = _client_returning()
+    ok = MagicMock(parsed=_answer(build_schema(k)), usage_metadata=None)
+    client.models.generate_content.side_effect = [errors.ServerError(503, {"error": {}}, None), ok]
+    gemini_client.evaluate(client, wav, k, "M1", **KW)
     assert client.models.generate_content.call_count == 2
 
 
-def test_generate_structured_raises_after_exhausting_retries():
-    client = MagicMock()
-    client.models.generate_content.side_effect = errors.ServerError(503, {"error": {}}, None)
-
-    with patch("src.gemini_client.time.sleep"):
-        with pytest.raises(errors.ServerError):
-            gemini_client._generate_structured(client, "model", ["x"], object, max_retries=2, label="t")
-
+def test_retries_429_then_exhausts(wav):
+    client = _client_returning()
+    client.models.generate_content.side_effect = errors.ClientError(429, {"error": {}}, None)
+    with pytest.raises(errors.ClientError):
+        gemini_client.evaluate(client, wav, k, "M1", model="m", max_retries=2, timeout_sec=1)
     assert client.models.generate_content.call_count == 2
 
 
-def test_generate_structured_retries_429_but_raises_other_client_errors():
-    client = MagicMock()
-    not_found = errors.ClientError(404, {"error": {}}, None)
-    client.models.generate_content.side_effect = not_found
-
-    with pytest.raises(errors.ClientError) as exc_info:
-        gemini_client._generate_structured(client, "model", ["x"], object, max_retries=3, label="t")
-    assert exc_info.value.code == 404
+def test_non_429_client_error_raises(wav):
+    client = _client_returning()
+    client.models.generate_content.side_effect = errors.ClientError(404, {"error": {}}, None)
+    with pytest.raises(errors.ClientError):
+        gemini_client.evaluate(client, wav, k, "M1", **KW)
     assert client.models.generate_content.call_count == 1
+
+
+def test_uploaded_file_deleted_on_failure(wav):
+    client = MagicMock()
+    client.files.upload.return_value = _fake_uploaded_file()
+    client.models.generate_content.side_effect = errors.ClientError(400, {"error": {}}, None)
+    with pytest.raises(errors.ClientError):
+        gemini_client.evaluate(client, wav, k, "M1", **KW)
+    client.files.delete.assert_called_once_with(name="files/fake")

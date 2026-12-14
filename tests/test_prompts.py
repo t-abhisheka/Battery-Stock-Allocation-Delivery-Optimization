@@ -1,84 +1,53 @@
-import pytest
+from src import config
+from src.prompts import TranscriptOnly, build_schema, instruction
+from src.scoring.knowledge import load_knowledge
 
-from src.prompts import (
-    CallEvaluation,
-    NaiveCallEvaluation,
-    ScoreFromTranscript,
-    TranscriptionResult,
-    build_naive_prompt,
-    build_rubric_prompt,
-    build_score_from_transcript_prompt,
-    build_transcribe_prompt,
-)
-from src.rubric import MAX_TOTAL_SCORE, RUBRIC_CRITERIA
-
-CRITERION_NAMES = [c["name"] for c in RUBRIC_CRITERIA]
+k = load_knowledge(config.SAMPLE_KB_DIR)
 
 
-def test_naive_prompt_mentions_the_max_total_and_nothing_about_the_rubric():
-    prompt = build_naive_prompt()
-    assert str(MAX_TOTAL_SCORE) in prompt
-    for name in CRITERION_NAMES:
-        assert name not in prompt
+def _grade_props(schema_cls):
+    js = schema_cls.model_json_schema()
+    grades = js["$defs"]["Grades"]["properties"]
+    return js, {n: js["$defs"][g["$ref"].split("/")[-1]] for n, g in grades.items()}
 
 
-def test_naive_prompt_accepts_a_custom_max_total():
-    prompt = build_naive_prompt(max_total=10)
-    assert "10" in prompt
-    assert str(MAX_TOTAL_SCORE) not in prompt or MAX_TOTAL_SCORE == 10
+def test_schema_has_every_kpi_and_levels():
+    js, grades = _grade_props(build_schema(k))
+    assert set(grades) == {f"kpi_{n}" for n in range(1, 12)}
+    assert grades["kpi_5"]["properties"]["level"]["enum"] == ["Poor", "Satisfied", "N/A"]
+    assert {"evidence", "reason"} <= set(grades["kpi_1"]["properties"])
+    assert {"transcript", "fields", "customer_tone", "agent_tone"} <= set(js["properties"])
+    assert not any("total" in p or "point" in p for p in js["properties"])
 
 
-def test_naive_call_evaluation_has_no_breakdown_or_tone_fields():
-    fields = NaiveCallEvaluation.model_fields
-    assert set(fields) == {"total_score", "notes"}
+def test_schema_without_transcript_or_evidence():
+    js, grades = _grade_props(build_schema(k, with_transcript=False, with_evidence=False))
+    assert not {"transcript", "fields", "customer_tone", "agent_tone"} & set(js["properties"])
+    assert set(grades["kpi_1"]["properties"]) == {"level"}
 
 
-def test_rubric_prompt_mentions_every_criterion_and_the_company_context():
-    prompt = build_rubric_prompt()
-    for name in CRITERION_NAMES:
-        assert name in prompt
-    assert "Homelands" in prompt
+def test_transcript_only_fields():
+    assert set(TranscriptOnly.model_fields) == {"transcript", "customer_tone", "agent_tone"}
 
 
-def test_call_evaluation_schema_has_one_field_per_criterion():
-    fields = CallEvaluation.model_fields["score_breakdown"].annotation.model_fields
-    assert set(fields) == set(CRITERION_NAMES)
+def test_b2_instruction_has_no_guide_text():
+    sentence = "This invented guide exists only to exercise the Quartzfern loader and tests."
+    assert sentence in k.guide
+    b2 = instruction(k, "B2")
+    assert sentence not in b2
+    assert "kpi_5" in b2 and "Satisfied" in b2
 
 
-def test_transcribe_prompt_says_nothing_about_scoring_or_the_rubric():
-    prompt = build_transcribe_prompt()
-    for name in CRITERION_NAMES:
-        assert name not in prompt
-    assert "score" not in prompt.lower()
+def test_m1_instruction_has_guide_and_no_features():
+    text = instruction(k, "M1")
+    assert "Quartzfern" in text and "Measured audio features" not in text
 
 
-def test_score_from_transcript_prompt_embeds_the_given_transcript():
-    transcript = "Agent: Hello! Customer: Hi there."
-    prompt = build_score_from_transcript_prompt(transcript)
-    assert transcript in prompt
-    for name in CRITERION_NAMES:
-        assert name in prompt
+def test_m3_instruction_includes_features():
+    assert "silence_ratio=0.12" in instruction(k, "M3", "silence_ratio=0.12")
+    assert "Measured audio features" in instruction(k, "M3", "silence_ratio=0.12")
 
 
-def test_transcription_result_and_score_from_transcript_schemas_are_disjoint():
-    assert set(TranscriptionResult.model_fields) == {"transcript", "customer_tone", "agent_tone"}
-    assert set(ScoreFromTranscript.model_fields) == {"score_breakdown", "total_score", "notes"}
-
-
-@pytest.mark.parametrize("tone", ["friendly", "neutral", "aggressive"])
-def test_call_evaluation_accepts_each_valid_tone(tone):
-    breakdown = {name: 0 for name in CRITERION_NAMES}
-    evaluation = CallEvaluation(
-        transcript="x", customer_tone=tone, agent_tone=tone,
-        score_breakdown=breakdown, total_score=0, notes="",
-    )
-    assert evaluation.customer_tone == tone
-
-
-def test_call_evaluation_rejects_an_invalid_tone():
-    breakdown = {name: 0 for name in CRITERION_NAMES}
-    with pytest.raises(Exception):
-        CallEvaluation(
-            transcript="x", customer_tone="furious", agent_tone="neutral",
-            score_breakdown=breakdown, total_score=0, notes="",
-        )
+def test_m2_instructions_differ():
+    assert "transcript only" in instruction(k, "M2-grade")
+    assert "Quartzfern" not in instruction(k, "M2-transcribe")
