@@ -98,5 +98,6 @@ def test_bootstrap_all_nan():
 
 def test_majority_levels():
     grades = [{1: "Poor", 2: "Good"}, {1: "Poor", 2: "Bad"}, {1: "Excellent"}]
-    # KPI 2 ties Bad/Good -> label that sorts first
-    assert majority_levels(grades) == {1: "Poor", 2: "Bad"}
+    # KPI 2 ties Bad/Good -> the level listed first wins, not the alphabetical one
+    lv = {1: ("Poor", "Satisfied", "Excellent"), 2: ("Good", "Bad")}
+    assert majority_levels(grades, lv) == {1: "Poor", 2: "Good"}

@@ -28,3 +28,11 @@ def test_truncated_last_line_is_skipped(tmp_path):
 
 def test_missing_file(tmp_path):
     assert results.load(tmp_path / "none.jsonl") == {}
+
+
+def test_default_evaluate_files_skip_demo_runs(tmp_path, monkeypatch):
+    from src import main
+    monkeypatch.setattr(config, "RESULTS_DIR", tmp_path)
+    for n in ("M1_m_run1.jsonl", "M1_m_rundemo.jsonl"):
+        (tmp_path / n).write_text("")
+    assert [p.name for p in main.default_result_files()] == ["M1_m_run1.jsonl"]

@@ -45,3 +45,10 @@ def test_fingerprint_survives_json_round_trip():
 def test_knowledge_dir_resolves_relative_and_override(tmp_path):
     assert config.knowledge_dir("kb_sample") == config.PROJECT_ROOT / "kb_sample"
     assert config.knowledge_dir(str(tmp_path)) == tmp_path
+
+
+def test_readme_is_not_reference(tmp_path):
+    root = _copy_kb(tmp_path)
+    (root / "02_Reference").mkdir(exist_ok=True)
+    (root / "02_Reference" / "README.md").write_text("notes for humans", encoding="utf-8")
+    assert not any("README" in name for name, _ in load_knowledge(root).reference)

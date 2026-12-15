@@ -558,10 +558,15 @@ def cmd_write_gold_template(args: argparse.Namespace) -> None:
     print(f"template: {path}")
 
 
+def default_result_files() -> list[Path]:
+    """All result files except demo runs, which hold only a few calls."""
+    return sorted(p for p in config.RESULTS_DIR.glob("*.jsonl") if not p.stem.endswith("_rundemo"))
+
+
 def cmd_evaluate(args: argparse.Namespace) -> None:
     from src.evaluation import run_experiments
 
-    paths = [Path(p) for p in args.results] if args.results else sorted(config.RESULTS_DIR.glob("*.jsonl"))
+    paths = [Path(p) for p in args.results] if args.results else default_result_files()
     if not paths:
         logger.error("No result files found. Run `score` first.")
         sys.exit(1)

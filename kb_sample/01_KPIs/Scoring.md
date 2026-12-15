@@ -37,8 +37,8 @@ Each row becomes a column in the report. Separate choices with semicolons, or us
 
 | Flag | When |
 |---|---|
-| Not a sales call | Wrong number or unrelated caller |
-| Not analysable | The recording is too poor to follow |
+| Off-topic call | Wrong number or unrelated caller |
+| Unclear recording | The recording is too poor to follow |
 
 ## Special cases
 Use `-` when no KPI is affected.

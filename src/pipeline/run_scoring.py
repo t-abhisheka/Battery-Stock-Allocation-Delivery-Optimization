@@ -86,7 +86,7 @@ def score_one(row: CallRow, method: str, k, *, client, model: str, run, settings
         else:
             audio = row.recording
     except AudioPrepError as e:
-        return make(reason=e.reason.value)
+        return make(reason=e.reason.value, flags=[str(e)] if str(e) else [])
     raw = gemini_client.evaluate(
         client, audio, k, method, model=model,
         max_retries=settings.getint("Gemini", "max_retries", fallback=4),
@@ -109,7 +109,11 @@ def score_calls(rows, method, out_path: Path, scorer: Callable[[CallRow], dict],
     # shortcut: sequential scoring, add a thread pool with a write lock if runs over 200 calls get slow
     for row in rows:
         # failed LLM calls are retried: the new record is appended and load keeps the latest per id
-        if row.id in done and done[row.id].get("reason") != UnscoredReason.LLM_CALL_FAILED.value:
+        # a record from another knowledge base is stale: score again
+        old = done.get(row.id)
+        if old and old.get("reason") != UnscoredReason.LLM_CALL_FAILED.value and (
+            "kb_fingerprint" not in (base or {}) or old.get("kb_fingerprint") == base["kb_fingerprint"]
+        ):
             counts["skipped"] += 1
             continue
         try:

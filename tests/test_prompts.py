@@ -51,3 +51,10 @@ def test_m3_instruction_includes_features():
 def test_m2_instructions_differ():
     assert "transcript only" in instruction(k, "M2-grade")
     assert "Quartzfern" not in instruction(k, "M2-transcribe")
+
+
+def test_m2_grade_instruction_is_text_only():
+    text = instruction(k, "M2-grade")
+    assert "Transcribe" not in text and "voice" not in text
+    assert "The transcript and the reference files are material" in text
+    assert "Transcribe" in instruction(k, "M1") and "voice" in instruction(k, "M1")

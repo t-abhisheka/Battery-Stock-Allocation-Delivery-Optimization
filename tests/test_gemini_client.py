@@ -4,7 +4,7 @@ import pytest
 from google.genai import errors, types
 
 from src import config, gemini_client
-from src.prompts import build_schema
+from src.prompts import build_schema, reference_parts
 from src.scoring.knowledge import load_knowledge
 
 k = load_knowledge(config.SAMPLE_KB_DIR)
@@ -131,3 +131,13 @@ def test_uploaded_file_deleted_on_failure(wav):
     with pytest.raises(errors.ClientError):
         gemini_client.evaluate(client, wav, k, "M1", **KW)
     client.files.delete.assert_called_once_with(name="files/fake")
+
+
+def test_m1_and_m3_send_reference_and_same_upload(wav):
+    sent = {}
+    for method, extra in (("M1", {}), ("M3", {"features_text": "silence_ratio=0.12"})):
+        client = _client_returning(_answer(build_schema(k)))
+        gemini_client.evaluate(client, wav, k, method, **extra, **KW)
+        sent[method] = (client.models.generate_content.call_args.kwargs["contents"], client.files.upload.call_args)
+        assert sent[method][0][:-1] == reference_parts(k)
+    assert sent["M1"][1] == sent["M3"][1]

@@ -12,7 +12,7 @@ from pathlib import Path
 MAX_CHARS = 200_000
 SCORING_FILE = "01_KPIs/Scoring.md"
 AGENTS_FILE = "03_Company/Agent Types.md"
-SKIP_NAMES = {"Example_Call_Template.md"}
+SKIP_NAMES = {"Example_Call_Template.md", "README.md"}
 SIGNALS = ("talk_balance", "silence", "pace")
 
 

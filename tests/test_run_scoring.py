@@ -170,3 +170,32 @@ def test_gemini_missing_recording(gem, tmp_path, method):
     row = CallRow("1", "A1", tmp_path / "nope.wav")
     rec = run_scoring.score_one(row, method, k, client=None, model="m", run="1", settings=_S())
     assert rec["reason"] == "recording_not_found" and not calls
+
+
+def test_record_from_other_knowledge_base_is_rescored(tmp_path):
+    out = tmp_path / "r.jsonl"
+    results.append(out, {"id": "1", "ok": True, "kb_fingerprint": "old"})
+    results.append(out, {"id": "2", "ok": True, "kb_fingerprint": "new"})
+    seen = []
+
+    def scorer(row):
+        seen.append(row.id)
+        return {"id": row.id, "ok": True, "kb_fingerprint": "new"}
+
+    run_scoring.score_calls(_rows("1", "2"), "M1", out, scorer, base={"kb_fingerprint": "new"})
+    assert seen == ["1"] and results.load(out)["1"]["kb_fingerprint"] == "new"
+
+
+def test_audio_prep_failure_keeps_detail(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "RECORDINGS_DIR", tmp_path)
+    monkeypatch.setattr(config, "INTERIM_DIR", tmp_path / "interim")
+    p = tmp_path / "short.wav"
+    with wave.open(str(p), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\0\0" * 16000 * 5)
+    k = load_knowledge(config.SAMPLE_KB_DIR)
+    for method in ("B1", "M3"):
+        rec = run_scoring.score_one(CallRow("1", "A1", p), method, k, client=None, model="m", run="1", settings=_S())
+        assert rec["reason"] == "audio_prep_failed" and rec["flags"] == ["duration 5.0s below minimum 20.0s"]

@@ -27,7 +27,7 @@ def write_gold(tmp_path, rows):
     return path
 
 
-def rec(i, grades=None, ok=True, ct="calm", fp=None, dns="none"):
+def rec(i, grades=None, ok=True, ct="friendly", fp=None, dns="none"):
     grades = BEST if grades is None else grades
     pts = {"total": 7} if ok else None
     return {"id": i, "ok": ok, "kb_fingerprint": fp or K.fingerprint, "do_not_score": dns if ok else None,
@@ -45,7 +45,7 @@ def test_gold_typo_names_row_and_kpi(tmp_path):
 
 
 def test_do_not_score_row_with_blank_kpis_is_excluded(tmp_path):
-    rows = [{"Id": "1"}, {"Id": "2", "dns": "Not analysable", "grades": {}}]
+    rows = [{"Id": "1"}, {"Id": "2", "dns": "Unclear recording", "grades": {}}]
     t = run(tmp_path, rows, {"M1_x_run1": {"1": rec("1"), "2": rec("2")}})
     assert t["summary"].loc[0, "N"] == 1
 
@@ -111,8 +111,8 @@ def test_majority_human2_differences_and_no_warnings(tmp_path):
 
 
 def test_tone_and_dns_agreement(tmp_path):
-    rows = [{"Id": "1", "ct": "calm"}, {"Id": "2", "ct": "angry"}, {"Id": "3", "dns": "Not analysable", "grades": {}}]
-    recs = {"1": rec("1"), "2": rec("2"), "3": rec("3", dns="Not analysable")}
+    rows = [{"Id": "1", "ct": "friendly"}, {"Id": "2", "ct": "aggressive"}, {"Id": "3", "dns": "Unclear recording", "grades": {}}]
+    recs = {"1": rec("1"), "2": rec("2"), "3": rec("3", dns="Unclear recording")}
     s = run(tmp_path, rows, {"M1_x_run1": recs})["summary"].loc[0]
     assert s["customer_tone_accuracy"] == 0.5 and s["dns_agreement"] == 1.0
 
@@ -146,7 +146,7 @@ def test_result_file_without_common_calls_does_not_raise(tmp_path):
 
 
 def test_missing_predicted_tone_is_nan(tmp_path):
-    s = run(tmp_path, [{"Id": "1", "ct": "calm"}], {"B1_a_run1": {"1": rec("1", {n: BEST[n] for n in AUDIO}, ct=None)}})["summary"].loc[0]
+    s = run(tmp_path, [{"Id": "1", "ct": "friendly"}], {"B1_a_run1": {"1": rec("1", {n: BEST[n] for n in AUDIO}, ct=None)}})["summary"].loc[0]
     assert s["customer_tone_accuracy"] != s["customer_tone_accuracy"]
 
 
@@ -164,3 +164,30 @@ def test_fast_kappa_matches_metrics():
     g, p = ["Poor", "Satisfied", "Excellent", "Poor", "Excellent"], ["Poor", "Excellent", "Excellent", "Satisfied", "Satisfied"]
     lv = ("Poor", "Satisfied", "Excellent")
     assert _fast_kappa(g, p, lv) == pytest.approx(kpi_metrics(g, p, lv)["kappa"])
+
+
+def test_gold_tone_lowercased_and_validated(tmp_path):
+    assert load_gold(write_gold(tmp_path, [{"Id": "1", "ct": "Friendly"}]), K).loc[0, "customer_tone"] == "friendly"
+    with pytest.raises(GoldError, match=r"Id 1.*customer_tone.*'happy'"):
+        load_gold(write_gold(tmp_path, [{"Id": "1", "ct": "happy"}]), K)
+
+
+def test_constant_prediction_has_zero_kappa_in_both_functions():
+    from src.evaluation.metrics import kpi_metrics
+    from src.evaluation.run_experiments import _fast_kappa
+    g, p, lv = ["Satisfied"] * 45 + ["Poor"] * 5, ["Satisfied"] * 50, ("Poor", "Satisfied", "Excellent")
+    assert kpi_metrics(g, p, lv)["kappa"] == 0.0 and _fast_kappa(g, p, lv) == 0.0
+    assert _fast_kappa(["Poor"] * 5, ["Poor"] * 5, lv) != _fast_kappa(["Poor"] * 5, ["Poor"] * 5, lv)  # one gold class: nan
+
+
+def test_majority_kappa_zero_and_human2_summary_and_b1_dns_nan(tmp_path):
+    rows = [{"Id": "1", "grades": BEST | {1: "Poor"}}, {"Id": "2"}, {"Id": "3"}]
+    gold = load_gold(write_gold(tmp_path, rows), K)
+    b1 = {i: rec(i, {n: BEST[n] for n in AUDIO}) for i in "123"}
+    t = evaluate_all(gold, {"B1_audio_run1": b1}, K, second_grader=gold)
+    maj = t["per_kpi"][(t["per_kpi"].method == "Majority") & (t["per_kpi"].kpi == "kpi_1")].iloc[0]
+    assert maj["kappa"] == 0.0
+    s = t["summary"].set_index("method")
+    assert s.loc["Human2", "mean_accuracy"] == 1.0 and s.loc["Human2", "mean_kappa"] == s.loc["Human2", "mean_kappa"]
+    assert s.loc["Human2", "mean_accuracy_lo"] == s.loc["Human2", "mean_accuracy_lo"]
+    assert s.loc["B1_audio_run1", "dns_agreement"] != s.loc["B1_audio_run1", "dns_agreement"]

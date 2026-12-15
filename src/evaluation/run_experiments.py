@@ -13,7 +13,9 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import f1_score
 
-from src import config, results
+from typing import get_args
+
+from src import config, prompts, results
 from src.evaluation.metrics import bootstrap_ci, confusion, kpi_metrics, majority_levels, total_metrics
 from src.scoring.knowledge import Knowledge, load_knowledge
 from src.scoring.points import score
@@ -44,6 +46,12 @@ def load_gold(path: Path, k: Knowledge) -> pd.DataFrame:
     df = df.apply(lambda c: c.str.strip())  # every cell, so later comparisons are exact
     if df["Id"].duplicated().any():
         raise GoldError(f"Id {df['Id'][df['Id'].duplicated()].iloc[0]} appears twice.")
+    allowed_tones = get_args(prompts.TONES)
+    for col in TONES:
+        df[col] = df[col].str.lower()
+        for _, row in df.iterrows():
+            if row[col] and row[col] not in allowed_tones:
+                raise GoldError(f"Id {row['Id']}: {col} is '{row[col]}'. Allowed: {', '.join(allowed_tones)} (or blank).")
     df["do_not_score"] = df["do_not_score"].where(~df["do_not_score"].str.lower().isin(["", "none"]), "none")
     flags = [s.flag for s in k.specials]
     for _, row in df.iterrows():
@@ -90,7 +98,7 @@ def _fast_kappa(gold, pred, levels) -> float:
     if len(pairs) < 2:
         return NAN
     g, p = np.array(pairs).T
-    if len(set(g)) < 2 or len(set(p)) < 2:
+    if len(set(g)) < 2:
         return NAN
     obs = np.zeros((len(levels), len(levels)))
     np.add.at(obs, (g, p), 1)
@@ -150,8 +158,9 @@ def evaluate_all(gold: pd.DataFrame, methods: dict[str, dict[str, dict]], k: Kno
         tstat = lambda m: lambda s: total_metrics([tp[i][0] for i in s], [tp[i][1] for i in s])[m]
         ex_lo, ex_hi = _ci(tids, tstat("exact"))
         mae_lo, mae_hi = _ci(tids, tstat("mae"))
-        dd = {i: (G[i]["do_not_score"] != "none") == (ok[i]["do_not_score"] != "none") for i in both}
-        dns_lo, dns_hi = _ci(both, lambda s: _mean([float(dd[i]) for i in s]))
+        # B1 never judges do-not-score, so its agreement is undefined
+        dd = {} if name.startswith("B1_") else {i: (G[i]["do_not_score"] != "none") == (ok[i]["do_not_score"] != "none") for i in both}
+        dns_lo, dns_hi = _ci(list(dd), lambda s: _mean([float(dd[i]) for i in s]))
         kap = lambda s: _mean([_fast_kappa([gg[i][n] for i in s if i in preds[n]], [preds[n][i] for i in s if i in preds[n]], levels[n]) for n in kpis])
         kap_lo, kap_hi = _ci(ids, kap)
         summary.append({
@@ -164,12 +173,22 @@ def evaluate_all(gold: pd.DataFrame, methods: dict[str, dict[str, dict]], k: Kno
             **{f"{t}_{m}": v for t in TONES for m, v in zip(("accuracy", "macro_f1"), _tone(ok, G, t))},
         })
 
-    maj = majority_levels([gg[i] for i in scored])
+    maj = majority_levels([gg[i] for i in scored], levels)
     per_kpi += [kpi_row("Majority", n, scored, {i: maj[n] for i in scored}) for n in levels if n in maj]
     if second_grader is not None:
         H = second_grader.set_index("Id").to_dict("index")
         both = [i for i in scored if i in H and H[i]["do_not_score"] == "none"]
-        per_kpi += [kpi_row("Human2", n, both, {i: H[i][f"kpi_{n}"] for i in both}) for n in levels]
+        h_rows = [kpi_row("Human2", n, both, {i: H[i][f"kpi_{n}"] for i in both}) for n in levels]
+        per_kpi += h_rows
+        h_preds = {n: {i: H[i][f"kpi_{n}"] for i in both} for n in levels}
+        h_hit = {n: {i: gg[i][n] == h_preds[n][i] for i in both} for n in levels}
+        h_kpis = list(levels)
+        a_lo, a_hi = _ci(both, lambda s: _mean_acc(h_hit, h_kpis, s))
+        k_lo, k_hi = _ci(both, lambda s: _mean([_fast_kappa([gg[i][n] for i in s], [h_preds[n][i] for i in s], levels[n]) for n in h_kpis]))
+        summary.append({
+            "method": "Human2", "N": len(both), "mean_accuracy": _mean_acc(h_hit, h_kpis, both), "mean_accuracy_lo": a_lo,
+            "mean_accuracy_hi": a_hi, "mean_kappa": _mean([r["kappa"] for r in h_rows]), "mean_kappa_lo": k_lo, "mean_kappa_hi": k_hi,
+        })
 
     diffs = []
     m1s = [m for m in methods if m.startswith("M1_")]
@@ -201,7 +220,7 @@ def evaluate(kb: str | None, gold_path: Path, result_paths: list[Path], second_p
     second = load_gold(second_path, k) if second_path else None
     methods = {p.stem: results.load(p) for p in sorted(result_paths)}
     if bad := check_fingerprints(methods, k):
-        raise SystemExit(f"These result files were made with a different knowledge base: {', '.join(bad)}. Score again.")
+        raise SystemExit(f"These result files were made with a different knowledge base: {', '.join(bad)}. Delete the file or use a new --run, then score again.")
     if leaked := check_leakage(list(gold["Id"]), k):
         raise SystemExit(f"Graded call Ids appear in the knowledge base text: {', '.join(leaked)}. Remove them first.")
     tables = evaluate_all(gold, methods, k, second)

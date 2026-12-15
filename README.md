@@ -6,14 +6,14 @@
 > capstone project, *Battery Stock Allocation & Delivery Optimization*.
 > After a layoff I lost access to that project's data, and after joining a
 > new employer I moved the capstone to this call-QA pipeline for a
-> real-estate company's call center.
+> company's call center.
 
 ## Purpose
 
 Callgrade downloads call recordings from the mCallCenter portal, samples a
 subset, and grades each call with five methods so they can be compared
 against grades from a person. Each call gets one level per KPI (for example
-Poor, Fair, Satisfied) instead of a points total. Calls are multilingual
+Poor, Satisfied, Excellent) instead of a points total. Calls are multilingual
 (Sinhala, Tamil, English or a mix).
 
 ## Setup
@@ -86,12 +86,14 @@ python -m src.main sample --seed 42
 python -m src.main fetch-recordings
 
 # 2. Score with each method (resumable; rerun to continue)
-python -m src.main score --method B1
+python -m src.main score --method B1 --kb kb_private
 python -m src.main score --method B2 --kb kb_private
 python -m src.main score --method M1 --kb kb_private
 python -m src.main score --method M2 --kb kb_private
 python -m src.main score --method M3 --kb kb_private
 #    Options: --model, --run, --input, --limit
+#    A result file made with another knowledge base is scored again
+#    automatically; or delete the file, or use a new --run.
 
 # 3. Write an empty grades sheet
 python -m src.main write-gold-template --kb kb_private
@@ -106,6 +108,7 @@ python -m src.main build-report --results data/results/<file>.jsonl --kb kb_priv
 
 # 6. Show the stages for a few calls (no Gemini needed with B1)
 python -m src.main demo --calls 1 --kb kb_sample --methods B1
+#    Writes data/results/*_rundemo.jsonl; evaluate ignores these by default.
 ```
 
 Running `python -m src.main` with no arguments prints the list of commands.
@@ -114,8 +117,8 @@ Running `python -m src.main` with no arguments prints the list of commands.
 
 | Consumer | Audio it receives |
 |---|---|
-| Gemini (B2, M1, M2, M3) | The original recording as downloaded (8 kHz MP3 in the files checked). No resampling. |
-| B1 | 16 kHz mono 16-bit PCM WAV. Calls under 20 seconds are rejected. |
+| Gemini (B2, M1, M2, M3 upload) | The original recording as downloaded (8 kHz MP3 in the files checked). No resampling. |
+| B1, M3 | 16 kHz mono 16-bit PCM WAV (M3 needs it for its audio features; it still sends the original recording to Gemini). Calls under 20 seconds are rejected, for M3 too. |
 
 Upsampling 8 kHz audio to 16 kHz changes the format only. It adds no detail
 above 4 kHz.

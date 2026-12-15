@@ -23,7 +23,7 @@ def _kappa(gold, pred, levels) -> float:
     if len(pairs) < 2:
         return float("nan")
     g, p = zip(*pairs)
-    if len(set(g)) < 2 or len(set(p)) < 2:
+    if len(set(g)) < 2:  # a constant prediction still scores 0, not nan
         return float("nan")
     return float(cohen_kappa_score(g, p, weights="linear"))
 
@@ -69,10 +69,11 @@ def bootstrap_ci(ids: list[str], stat: Callable[[list[str]], float], n: int = 10
     return float(np.percentile(vals, 2.5)), float(np.percentile(vals, 97.5))
 
 
-def majority_levels(gold_grades: list[dict[int, str]]) -> dict[int, str]:
+def majority_levels(gold_grades: list[dict[int, str]], levels_by_kpi: dict[int, tuple[str, ...]]) -> dict[int, str]:
     out = {}
     for kpi in sorted({k for g in gold_grades for k in g}):
         counts = Counter(g[kpi] for g in gold_grades if kpi in g)
-        # Ties: level order is not available here, so the label that sorts first wins.
-        out[kpi] = min(counts, key=lambda lv: (-counts[lv], lv))
+        # Ties: the level listed first in the knowledge base wins (N/A last).
+        order = [*levels_by_kpi[kpi], NA]
+        out[kpi] = min(counts, key=lambda lv: (-counts[lv], order.index(lv) if lv in order else len(order)))
     return out
