@@ -45,7 +45,8 @@ def _client_returning(*parsed_responses):
 
 @pytest.fixture(autouse=True)
 def _no_real_usage_logging():
-    with patch("src.gemini_client.usage_tracker.record_call"), patch("src.gemini_client.time.sleep"):
+    with patch("src.gemini_client.usage_tracker.record_call"), patch("src.gemini_client.time.sleep"), \
+            patch("src.gemini_client._wait_for_quota"):
         yield
 
 

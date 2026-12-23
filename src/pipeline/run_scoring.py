@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -119,6 +120,9 @@ def score_calls(rows, method, out_path: Path, scorer: Callable[[CallRow], dict],
             continue
         try:
             rec = scorer(row)
+        except gemini_client.DailyLimitReached as e:
+            logging.getLogger("callgrade").error(str(e))
+            break
         except Exception as e:  # any model/network error becomes a failed record, the run goes on
             rec = {
                 "id": row.id, "agent": row.agent, "ok": False, "reason": UnscoredReason.LLM_CALL_FAILED.value,

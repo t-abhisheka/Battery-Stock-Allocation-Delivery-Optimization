@@ -2,7 +2,9 @@
 the parsed answer as a plain dict of levels; validation and points happen elsewhere."""
 import logging
 import time
+from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from google import genai
 from google.genai import errors, types
@@ -11,6 +13,38 @@ from src import config, usage_tracker
 from src.prompts import TranscriptOnly, build_schema, instruction, reference_parts
 
 logger = logging.getLogger("callgrade")
+
+# shortcut: free-tier limits of gemini-3.5-flash-lite, hard-coded; move to settings.ini if the model or tier changes
+RPM_LIMIT, RPD_LIMIT = 15, 500
+SENT_LOG = config.LOGS_DIR / "gemini_requests.log"  # one line per request sent: "<utc iso time> <model>"
+PACIFIC = ZoneInfo("America/Los_Angeles")  # Google resets the daily quota at midnight Pacific time
+
+
+class DailyLimitReached(Exception):
+    pass
+
+
+def _wait_for_quota(model: str) -> None:
+    """Sleep until one more request fits in RPM_LIMIT per 60 s; raise DailyLimitReached once RPD_LIMIT
+    requests went out today. Counts from SENT_LOG, so separate runs share the budget."""
+    sent = []
+    if SENT_LOG.exists():
+        for line in SENT_LOG.read_text(encoding="utf-8").splitlines():
+            ts, _, m = line.partition(" ")
+            if m == model:
+                sent.append(datetime.fromisoformat(ts))
+    now = datetime.now(timezone.utc)
+    today = now.astimezone(PACIFIC).date()
+    if sum(t.astimezone(PACIFIC).date() == today for t in sent) >= RPD_LIMIT:
+        raise DailyLimitReached(f"{RPD_LIMIT} requests already sent today for {model}. Run again after midnight Pacific time.")
+    recent = sorted(t for t in sent if (now - t).total_seconds() < 60)
+    if len(recent) >= RPM_LIMIT:
+        wait = 60 - (now - recent[-RPM_LIMIT]).total_seconds() + 1
+        logger.info(f"RPM limit: waiting {wait:.0f}s")
+        time.sleep(wait)
+    SENT_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(SENT_LOG, "a", encoding="utf-8") as f:
+        f.write(f"{datetime.now(timezone.utc).isoformat()} {model}\n")
 
 
 def get_client() -> genai.Client:
@@ -43,6 +77,7 @@ def _generate_structured(client, model, contents, system_instruction, response_s
     anything else surfaces immediately."""
     last_error = None
     for attempt in range(1, max_retries + 1):
+        _wait_for_quota(model)  # every attempt counts, retries included
         try:
             response = client.models.generate_content(
                 model=model,
