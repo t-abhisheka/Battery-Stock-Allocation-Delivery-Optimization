@@ -98,6 +98,10 @@ python -m src.main score --method M3 --kb kb_private
 # 3. Write an empty grades sheet
 python -m src.main write-gold-template --kb kb_private
 #    Fill data/gold/grades.csv by hand. The grader must not have seen any AI output.
+#    Or import a grading workbook (also writes the input CSV and copies the recordings):
+#    python -m src.evaluation.import_sheet "Manual Grading/<file>.xlsx" --recordings "Manual Grading/Recordings"
+#    Then score with --input data/samples/with_recordings_manual_grading.csv
+#    Agent types (SM, IHM) come from kb_private/03_Company/Agent Types.md, keyed by the Agent column.
 
 # 4. Compare every result file with the human grades
 python -m src.main evaluate --kb kb_private
