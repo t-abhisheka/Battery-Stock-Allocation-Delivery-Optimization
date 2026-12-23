@@ -5,7 +5,7 @@
     python -m src.evaluation.improvement_round run --part test --steps control <chosen step>
     python -m src.evaluation.improvement_round compare --part test
 
-Plan and rules: docs/improvement_round.md. No audio is sent; long digit runs are masked first."""
+No audio is sent; long digit runs are masked first."""
 from __future__ import annotations
 
 import argparse

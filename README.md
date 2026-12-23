@@ -112,6 +112,9 @@ python -m src.main write-gold-template --kb kb_private
 python -m src.main evaluate --kb kb_private
 #    Optional: --second-grader other_grades.csv to measure human agreement
 
+#    Before-and-after round on M2:
+#    python -m src.evaluation.improvement_round compare --part test
+
 # 5. Excel report for one result file
 python -m src.main build-report --results data/results/<file>.jsonl --kb kb_private
 
