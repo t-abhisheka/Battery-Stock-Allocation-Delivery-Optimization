@@ -64,14 +64,19 @@ Signals available: `talk_balance`, `silence`, `pace`.
 
 ## Architecture
 
-```
-call log (portal CSV)
-   -> sample (seeded, per-agent)
-   -> recordings (downloaded MP3)
-   -> B1 / B2 / M1 / M2 / M3
-   -> results JSONL (data/results)
-   -> evaluate (with human grades)
-   -> tables and report (data/reports)
+```mermaid
+flowchart TD
+    P[Portal: call log and recordings] --> F[Normalise and filter] --> S[Sample per agent] --> A[Audio preparation]
+    K[Knowledge base: guide, scoring tables, agent types] --> Q[Prompt and answer schema]
+    A --> B1[B1 audio rules, no LLM]
+    A --> G[B2, M1, M2, M3 with Gemini]
+    Q --> G
+    G --> L[Request limiter and retries]
+    L --> V[Validate levels, compute points in code]
+    B1 --> V
+    V --> R[Result files, JSONL]
+    H[Human grades] --> E[Evaluate: accuracy, kappa, macro-F1, intervals]
+    R --> E
 ```
 
 ## Commands, in run order
@@ -144,7 +149,9 @@ Tests use `kb_sample/` only and make no network calls.
 ## Known limits
 
 - The portal's web application firewall blocks some logins.
-- Gemini needs a paid key: each call takes about 5 requests, which the free quota does not cover.
+- One request per call for B2, M1 and M3, two for M2. The built-in limiter assumes the free tier of
+  `gemini-3.5-flash-lite` (15 a minute, 500 a day). On the free tier Google may use what you send to
+  improve its products.
 - Customer audio and the private guide are sent to Google when a Gemini method runs.
 - AI grading can be wrong. Check it against human grades before trusting it.
 - Upsampled 8 kHz audio has no detail above 4 kHz.
