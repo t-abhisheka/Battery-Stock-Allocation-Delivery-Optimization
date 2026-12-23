@@ -16,3 +16,6 @@ ai_resources/
 
 # Private knowledge base (company-specific scoring rules and guidance).
 kb_private/
+
+# Manual grading workbook and real call recordings (private).
+Manual Grading/
