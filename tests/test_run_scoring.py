@@ -157,6 +157,14 @@ def test_gemini_methods_skip_wav_cache(gem, tmp_path, method):
     assert not (tmp_path / "interim").exists()
 
 
+def test_agent_type_from_knowledge_base(gem):
+    k, calls, _, row = gem
+    k.agent_types["A1"] = "SM"
+    run_scoring.score_one(CallRow("1", " A1 ", row.recording), "M1", k, client=None, model="m", run="1", settings=_S())
+    run_scoring.score_one(CallRow("2", "A9", row.recording), "M1", k, client=None, model="m", run="1", settings=_S())
+    assert [c[2]["agent_type"] for c in calls] == ["SM", "unknown"]
+
+
 def test_invalid_answer_is_llm_response_invalid(gem):
     k, _, state, row = gem
     state["raw"] = {"grades": None}

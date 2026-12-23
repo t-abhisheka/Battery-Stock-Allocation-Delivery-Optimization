@@ -60,7 +60,7 @@ def _record(row, method, model, run, k, **over) -> dict:
         "id": row.id, "agent": row.agent, "method": method, "model": model, "run": str(run),
         "kb_fingerprint": k.fingerprint, "ok": False, "reason": None, "grades": {},
         "do_not_score": None, "special_cases": [], "points": None, "flags": [],
-        "customer_tone": None, "agent_tone": None, "transcript": None, "features": None,
+        "transcript": None, "features": None,
     }
     rec.update(over)
     return rec
@@ -92,13 +92,14 @@ def score_one(row: CallRow, method: str, k, *, client, model: str, run, settings
         max_retries=settings.getint("Gemini", "max_retries", fallback=4),
         timeout_sec=settings.getint("Gemini", "file_processing_timeout_sec", fallback=120),
         features_text=audio_features.features_text(feats) if feats else None,
+        agent_type=k.agent_types.get(row.agent.strip(), "unknown"),
     )
     v = validation.validate(k, raw)
     return make(
         ok=v.ok, reason=None if v.ok else UnscoredReason.LLM_RESPONSE_INVALID.value,
         grades={str(n): g for n, g in v.grades.items()}, do_not_score=v.do_not_score,
         special_cases=v.special_cases, points=v.points, flags=v.flags,
-        customer_tone=v.customer_tone, agent_tone=v.agent_tone, transcript=raw.get("transcript"),
+        transcript=raw.get("transcript"),
         features=dataclasses.asdict(feats) if feats else None,
     )
 
@@ -122,7 +123,7 @@ def score_calls(rows, method, out_path: Path, scorer: Callable[[CallRow], dict],
             rec = {
                 "id": row.id, "agent": row.agent, "ok": False, "reason": UnscoredReason.LLM_CALL_FAILED.value,
                 "grades": {}, "special_cases": [], "flags": [f"{type(e).__name__}: {e}"],
-                "do_not_score": None, "points": None, "customer_tone": None, "agent_tone": None,
+                "do_not_score": None, "points": None,
                 "transcript": None, "features": None, **(base or {}),
             }
         results.append(out_path, rec)

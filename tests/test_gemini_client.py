@@ -21,7 +21,7 @@ def _fake_uploaded_file(name: str = "files/fake"):
 def _answer(schema, **over):
     """A parsed answer instance of `schema` with every required field filled in."""
     levels = {f"kpi_{x.number}": {"level": x.levels[0], "evidence": "e", "reason": "r"} for x in k.kpis}
-    data = dict(transcript="Agent: hi", customer_tone="neutral", agent_tone="friendly",
+    data = dict(transcript="Agent: hi",
                 fields={"f0": "x"}, do_not_score="none", grades=levels, special_cases=[],
                 critical_fails=[], coaching_notes=[], instruction_attempt="")
     data.update(over)
@@ -81,12 +81,12 @@ def test_m3_passes_features(wav):
 
 def test_m2_makes_two_requests_and_merges(wav):
     from src.prompts import TranscriptOnly
-    t = _answer(TranscriptOnly, transcript="Agent: hello", customer_tone="aggressive")
+    t = _answer(TranscriptOnly, transcript="Agent: hello")
     g = _answer(build_schema(k, with_transcript=False))
     client = _client_returning(t, g)
     out = gemini_client.evaluate(client, wav, k, "M2", **KW)
     first, second = client.models.generate_content.call_args_list
-    assert out["transcript"] == "Agent: hello" and out["customer_tone"] == "aggressive"
+    assert out["transcript"] == "Agent: hello"
     assert out["grades"]["kpi_1"]["level"]
     assert client.files.upload.return_value in first.kwargs["contents"]
     assert "Agent: hello" in second.kwargs["contents"][-1]

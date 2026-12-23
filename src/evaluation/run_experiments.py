@@ -11,18 +11,13 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import f1_score
-
-from typing import get_args
-
-from src import config, prompts, results
+from src import config, results
 from src.evaluation.metrics import bootstrap_ci, confusion, kpi_metrics, majority_levels, total_metrics
 from src.scoring.knowledge import Knowledge, load_knowledge
 from src.scoring.points import score
 
 NAN = float("nan")
 NA = "N/A"
-TONES = ("customer_tone", "agent_tone")
 
 
 class GoldError(Exception):
@@ -30,7 +25,7 @@ class GoldError(Exception):
 
 
 def gold_columns(k: Knowledge) -> list[str]:
-    return ["Id", *[f"kpi_{p.number}" for p in k.kpis], "do_not_score", "special_cases", *TONES]
+    return ["Id", *[f"kpi_{p.number}" for p in k.kpis], "do_not_score", "special_cases"]
 
 
 def write_gold_template(path: Path, k: Knowledge) -> None:
@@ -46,12 +41,6 @@ def load_gold(path: Path, k: Knowledge) -> pd.DataFrame:
     df = df.apply(lambda c: c.str.strip())  # every cell, so later comparisons are exact
     if df["Id"].duplicated().any():
         raise GoldError(f"Id {df['Id'][df['Id'].duplicated()].iloc[0]} appears twice.")
-    allowed_tones = get_args(prompts.TONES)
-    for col in TONES:
-        df[col] = df[col].str.lower()
-        for _, row in df.iterrows():
-            if row[col] and row[col] not in allowed_tones:
-                raise GoldError(f"Id {row['Id']}: {col} is '{row[col]}'. Allowed: {', '.join(allowed_tones)} (or blank).")
     df["do_not_score"] = df["do_not_score"].where(~df["do_not_score"].str.lower().isin(["", "none"]), "none")
     flags = [s.flag for s in k.specials]
     for _, row in df.iterrows():
@@ -111,14 +100,6 @@ def _empty(columns: list[str]) -> pd.DataFrame:
     return pd.DataFrame(columns=columns)
 
 
-def _tone(ok: dict, G: dict, field: str) -> tuple[float, float]:
-    ids = [i for i in ok if i in G and G[i][field] and ok[i].get(field)]
-    if not ids:
-        return NAN, NAN
-    g, p = [G[i][field] for i in ids], [str(ok[i][field]) for i in ids]
-    return _mean([a == b for a, b in zip(g, p)]), float(f1_score(g, p, average="macro", zero_division=0))
-
-
 def evaluate_all(gold: pd.DataFrame, methods: dict[str, dict[str, dict]], k: Knowledge,
                  second_grader: pd.DataFrame | None = None) -> dict[str, pd.DataFrame]:
     levels = {p.number: p.levels for p in k.kpis}
@@ -170,7 +151,6 @@ def evaluate_all(gold: pd.DataFrame, methods: dict[str, dict[str, dict]], k: Kno
             "total_exact": tot["exact"], "total_exact_lo": ex_lo, "total_exact_hi": ex_hi,
             "total_mae": tot["mae"], "total_mae_lo": mae_lo, "total_mae_hi": mae_hi,
             "dns_agreement": _mean(dd.values()), "dns_agreement_lo": dns_lo, "dns_agreement_hi": dns_hi,
-            **{f"{t}_{m}": v for t in TONES for m, v in zip(("accuracy", "macro_f1"), _tone(ok, G, t))},
         })
 
     maj = majority_levels([gg[i] for i in scored], levels)

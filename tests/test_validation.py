@@ -18,9 +18,8 @@ def with_grade(n, level, **extra):
 
 
 def test_valid_answer_gets_points():
-    v = validate(K, raw(customer_tone="calm"))
+    v = validate(K, raw())
     assert v.ok and v.flags == [] and v.points["total"] == 7
-    assert v.customer_tone == "calm" and v.agent_tone is None
 
 
 def test_missing_grades_not_ok():

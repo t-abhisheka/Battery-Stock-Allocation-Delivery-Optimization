@@ -14,8 +14,6 @@ class Validated:
     do_not_score: str = "none"
     special_cases: list[str] = field(default_factory=list)
     points: dict | None = None
-    customer_tone: str | None = None
-    agent_tone: str | None = None
     flags: list[str] = field(default_factory=list)
 
 
@@ -24,8 +22,6 @@ def validate(k: Knowledge, raw: dict) -> Validated:
         ok=True,
         do_not_score=raw.get("do_not_score") or "none",
         special_cases=list(raw.get("special_cases") or []),
-        customer_tone=raw.get("customer_tone"),
-        agent_tone=raw.get("agent_tone"),
     )
     given = raw.get("grades")
     if not isinstance(given, dict):

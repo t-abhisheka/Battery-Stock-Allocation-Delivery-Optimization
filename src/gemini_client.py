@@ -77,7 +77,7 @@ def _generate_structured(client, model, contents, system_instruction, response_s
 
 
 def evaluate(client, audio_path: Path, k, method: str, *, model: str, max_retries: int,
-             timeout_sec: int, features_text: str | None = None) -> dict:
+             timeout_sec: int, features_text: str | None = None, agent_type: str = "unknown") -> dict:
     """Grade one call with B2, M1, M2 or M3 and return the answer as a dict."""
     uploaded = _upload_and_wait(client, audio_path, timeout_sec)
     name = audio_path.name
@@ -89,7 +89,7 @@ def evaluate(client, audio_path: Path, k, method: str, *, model: str, max_retrie
             )
             graded = _generate_structured(
                 client, model, [*reference_parts(k), f"Transcript:\n{heard['transcript']}"],
-                instruction(k, "M2-grade"), build_schema(k, with_transcript=False), max_retries, f"{name} (grade)",
+                instruction(k, "M2-grade", agent_type=agent_type), build_schema(k, with_transcript=False), max_retries, f"{name} (grade)",
             )
             return {**graded, **heard}
         if method == "B2":
@@ -97,7 +97,7 @@ def evaluate(client, audio_path: Path, k, method: str, *, model: str, max_retrie
         else:
             schema, contents = build_schema(k), [*reference_parts(k), uploaded]
         return _generate_structured(
-            client, model, contents, instruction(k, method, features_text), schema, max_retries, name
+            client, model, contents, instruction(k, method, features_text, agent_type), schema, max_retries, name
         )
     finally:
         _delete_file_quietly(client, uploaded)
