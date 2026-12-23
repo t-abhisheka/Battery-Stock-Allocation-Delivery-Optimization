@@ -5,6 +5,7 @@ Nothing here calls Gemini. The model returns levels only; points are
 computed in code."""
 from __future__ import annotations
 
+import dataclasses
 import re
 from typing import Literal
 
@@ -45,19 +46,26 @@ def _one_of(values):
     return Literal[tuple(values)] if values else str
 
 
-def build_schema(k: Knowledge, *, with_transcript: bool = True, with_evidence: bool = True) -> type[BaseModel]:
+def build_schema(k: Knowledge, *, with_transcript: bool = True, with_evidence: bool = True,
+                 with_facts: bool | None = None, evidence_first: bool = False) -> type[BaseModel]:
     """Field order is the review order: understand the call, then grade it."""
     call = {}
-    if with_transcript:
+    if with_transcript if with_facts is None else with_facts:
         fields = create_model("CallFields", **{
             f"f{i}": (_one_of(f.choices), Field(description=f"{f.name}: {f.description}"))
             for i, f in enumerate(k.fields)
         })
-        call = {"transcript": (str, ...), **({"fields": (fields, ...)} if k.fields else {})}  # Gemini rejects an empty object
+        call = {"fields": (fields, ...)} if k.fields else {}  # Gemini rejects an empty object
+    if with_transcript:
+        call = {"transcript": (str, ...), **call}
     evidence = {"evidence": (str, ...), "reason": (str, ...)} if with_evidence else {}
+    def grade(p):
+        level = {"level": (_one_of((*p.levels, "N/A")), ...)}
+        return create_model(f"Grade{p.number}", **({**evidence, **level} if evidence_first else {**level, **evidence}))
+
     grades = {
         f"kpi_{p.number}": (
-            create_model(f"Grade{p.number}", level=(_one_of((*p.levels, "N/A")), ...), **evidence),
+            grade(p),
             Field(description=p.name),
         )
         for p in k.kpis
@@ -140,3 +148,61 @@ def instruction(k: Knowledge, method: str, features_text: str | None = None, age
         text = _system_instruction(k, agent_type)
         return f"{text}\n\nMeasured audio features:\n{features_text}" if method == "M3" and features_text else text
     raise ValueError(f"Unknown method: {method}")
+
+
+# Improvement round: each step adds one change to the M2 grading request, on the same saved transcript.
+REGRADE_STEPS = ("control", "role", "evidence", "facts")
+EVIDENCE_CHECK = (
+    "For every KPI, write the evidence and the reason first, then choose the level that they support. "
+    "A Poor grade needs evidence of what the guide required and the agent did not do, or did wrong. "
+    "Before you answer, re-read your grades and correct any that the evidence or this agent type's rules do not support."
+)
+FACTS_FIRST = "Before grading anything, record the call fields. The grades must fit these facts."
+
+
+def guide_for_role(guide: str, role: str, roles) -> str:
+    """The guide with the rules of the other agent roles taken out. Unchanged if `role` is not one of `roles`."""
+    if role not in roles:
+        return guide
+    others = [r for r in roles if r != role]
+    only_other = lambda s: (any(re.search(rf"\b{re.escape(o)}\b", s) for o in others)
+                            and not re.search(rf"\b{re.escape(role)}\b", s))
+    out, header = [], None
+    for line in guide.split("\n"):
+        if line.lstrip().startswith("|"):
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if header is None:
+                header = cells
+            if role in header:  # one column per role
+                own = cells[header.index(role)]
+                for o in others:
+                    if o in header:
+                        own = own.replace(f"Same as {o}", cells[header.index(o)])
+                cells[header.index(role)] = own
+                line = "| " + " | ".join(c for c, h in zip(cells, header) if h not in others) + " |"
+            elif only_other(cells[0]):  # one row per role
+                continue
+        else:
+            header = None
+            if re.match(r"\s*([-*]|\d+\.)\s", line):  # a list item stays or goes whole
+                if only_other(line):
+                    continue
+            else:
+                sentences = re.split(r"(?<=[.!?])\s+", line)
+                if any(map(only_other, sentences)):
+                    line = " ".join(s for s in sentences if not only_other(s))
+        out.append(line)
+    return "\n".join(out)
+
+
+def regrade_request(k: Knowledge, step: str, agent_type: str) -> tuple[str, type[BaseModel]]:
+    """System instruction and answer schema for one cumulative step of REGRADE_STEPS."""
+    n = REGRADE_STEPS.index(step)
+    if n >= 1:
+        k = dataclasses.replace(k, guide=guide_for_role(k.guide, agent_type, sorted(set(k.agent_types.values()))))
+    text = instruction(k, "M2-grade", agent_type=agent_type)
+    if n >= 2:
+        text += f"\n\n{EVIDENCE_CHECK}"
+    if n >= 3:
+        text += f"\n\n{FACTS_FIRST}"
+    return text, build_schema(k, with_transcript=False, with_facts=n >= 3, evidence_first=n >= 2)

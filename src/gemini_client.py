@@ -1,6 +1,7 @@
 """Gemini calls for the four methods: B2, M1, M2 (two requests) and M3. Each returns
 the parsed answer as a plain dict of levels; validation and points happen elsewhere."""
 import logging
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,7 +11,7 @@ from google import genai
 from google.genai import errors, types
 
 from src import config, usage_tracker
-from src.prompts import TranscriptOnly, build_schema, instruction, reference_parts
+from src.prompts import TranscriptOnly, build_schema, instruction, reference_parts, regrade_request
 
 logger = logging.getLogger("callgrade")
 
@@ -18,6 +19,8 @@ logger = logging.getLogger("callgrade")
 RPM_LIMIT, RPD_LIMIT = 15, 500
 SENT_LOG = config.LOGS_DIR / "gemini_requests.log"  # one line per request sent: "<utc iso time> <model>"
 PACIFIC = ZoneInfo("America/Los_Angeles")  # Google resets the daily quota at midnight Pacific time
+
+_quota_lock = threading.Lock()  # one check at a time, so parallel requests cannot pass the limit together
 
 
 class DailyLimitReached(Exception):
@@ -72,12 +75,13 @@ def _delete_file_quietly(client: genai.Client, uploaded: types.File) -> None:
         pass
 
 
-def _generate_structured(client, model, contents, system_instruction, response_schema, max_retries, label):
+def _generate_structured(client, model, contents, system_instruction, response_schema, max_retries, label, temperature=None):
     """Retry-with-backoff for every structured call: 5xx and 429 are transient,
     anything else surfaces immediately."""
     last_error = None
     for attempt in range(1, max_retries + 1):
-        _wait_for_quota(model)  # every attempt counts, retries included
+        with _quota_lock:
+            _wait_for_quota(model)  # every attempt counts, retries included
         try:
             response = client.models.generate_content(
                 model=model,
@@ -86,6 +90,7 @@ def _generate_structured(client, model, contents, system_instruction, response_s
                     system_instruction=system_instruction,
                     response_mime_type="application/json",
                     response_schema=response_schema,
+                    temperature=temperature,
                 ),
             )
             usage_tracker.record_call(model=model, usage=response.usage_metadata, success=True)
@@ -136,3 +141,11 @@ def evaluate(client, audio_path: Path, k, method: str, *, model: str, max_retrie
         )
     finally:
         _delete_file_quietly(client, uploaded)
+
+
+def regrade(client, transcript: str, k, step: str, *, model: str, max_retries: int, agent_type: str, label: str) -> dict:
+    """Grade a saved transcript with one step of the improvement round, at temperature 0. Sends no audio."""
+    text, schema = regrade_request(k, step, agent_type)
+    return _generate_structured(
+        client, model, [*reference_parts(k), f"Transcript:\n{transcript}"], text, schema, max_retries, label, temperature=0,
+    )
